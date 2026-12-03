@@ -10,9 +10,7 @@
 - **DeepSeek Harness (DSH)**：`>= 0.2.2-rc.5`
 
 ```sh
-# 方式 A：从 npm 或离线 .tgz 包安装（以裸包名挂载，DSH 会同时加载后端与前端 UI）
-dsh plugin --profile web add dsh-autopilot
-# 或离线包：
+# 方式 A：安装离线 .tgz 包（在克隆的仓库中运行 npm ci && npm pack 生成）
 # dsh plugin --profile web add /path/to/dsh-autopilot-0.5.0.tgz
 
 # 方式 B：从源码仓库克隆并本地挂载

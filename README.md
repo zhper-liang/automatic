@@ -178,8 +178,7 @@ git clone https://github.com/zhper-liang/automatic.git
 cd automatic
 dsh plugin --profile web add "$(pwd)"
 
-# 方式 B：如果已发布至 npm 或拿到离线 .tgz 包
-# dsh plugin --profile web add dsh-autopilot
+# 方式 B：安装离线 .tgz 包（在克隆的仓库中运行 npm ci && npm pack 生成）
 # dsh plugin --profile web add /path/to/dsh-autopilot-0.5.0.tgz
 
 # 方式 C：本地软链热开发模式

@@ -178,8 +178,7 @@ git clone https://github.com/zhper-liang/automatic.git
 cd automatic
 dsh plugin --profile web add "$(pwd)"
 
-# Option B: Install from npm or an offline .tgz tarball
-# dsh plugin --profile web add dsh-autopilot
+# Option B: Install from an offline tarball (run npm ci && npm pack in the clone to build it)
 # dsh plugin --profile web add /path/to/dsh-autopilot-0.5.0.tgz
 
 # Option C: Local symlink for live development
