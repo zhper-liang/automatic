@@ -1,0 +1,20 @@
+# Default Cordis bundle patch when dsh-autopilot is installed as a DSH plugin.
+# Mounting via bare package name ("dsh-autopilot") lets dsh-client-modules
+# automatically load this package's "./client" browser bundle as well.
+- insert:
+    - id: dsh-autopilot
+      name: dsh-autopilot
+      config:
+        stateDir: ~/.dsh/autopilot
+        masterSessionId: autopilot-master
+        masterTitle: 总管助理 (Autopilot)
+        defaultCwd: "~"
+        heartbeatMinutes: 15
+        defaultNudgeCooldownMinutes: 240
+        quietHours:
+          start: "23:00"
+          end: "08:30"
+        forcePhonePushOnFollowup: false
+        wakeMasterOnWorkerDone: false
+        memoryDistiller:
+          enabled: false

@@ -1,0 +1,66 @@
+# Example DSH profile patch (cordis.patch.yml)
+# Recommended installation (enables BOTH host backend and web Kanban UI):
+#   dsh plugin --profile web add /path/to/dsh-autopilot
+# That automatically mounts cordis.bundle.yml with bare package name "dsh-autopilot".
+# Use this id-targeted block in ~/.dsh/profiles/web/cordis.patch.yml only to override defaults:
+
+- id: dsh-autopilot
+  name: dsh-autopilot
+  config:
+    # Plain folder storing tasks.json, settings.json, inbox.json, and memory/
+    stateDir: ~/.dsh/autopilot
+
+    # Fixed session ID for your main coordinator chat
+    masterSessionId: autopilot-master
+
+    # Display title for the Master session in DSH sidebar
+    masterTitle: 总管助理 (Autopilot)
+
+    # Default workspace directory for newly spawned task sessions (quoted in YAML)
+    defaultCwd: "~"
+
+    # Heartbeat scan interval (minutes). Zero LLM calls when nothing is due.
+    heartbeatMinutes: 15
+
+    # Default cooldown before nudging the same task again (minutes)
+    defaultNudgeCooldownMinutes: 240
+
+    # Do-not-disturb window (24h local time). No nudges or phone pushes during this range.
+    quietHours:
+      start: "23:00"
+      end: "08:30"
+
+    # Do NOT wake Master on every finished worker turn (results float directly to Kanban)
+    wakeMasterOnWorkerDone: false
+
+    # Phase 2: Route heartbeat/inbox events through an ephemeral cheap-model triage session (default true)
+    # triageEnabled: true
+    # triageModel:
+    #   provider: deepseek-official
+    #   model: deepseek-chat
+
+    # Phase 3/4: Model used for workspace profile.md generation & DSH-native ephemeral memory distillation
+    # (Can also be picked directly from the Kanban Defaults drawer or Memory Hub top bar)
+    # memoryModel:
+    #   provider: deepseek-official
+    #   model: deepseek-chat
+
+    # Phase 1: KV-safe Master tail full-snapshot thresholds (defaults: 10 real user turns / 90 minutes)
+    # contextSync:
+    #   fullSnapshotEveryTurns: 10
+    #   fullSnapshotMaxAgeMinutes: 90
+
+    # Dormant phone push slot (uncomment only when mobile notifications are desired)
+    # notify:
+    #   provider: ntfy
+    #   url: https://ntfy.sh/replace-with-your-private-topic
+    #   webBaseUrl: http://127.0.0.1:3080
+    forcePhonePushOnFollowup: false
+
+    # Optional external OpenAI-compatible distiller (when disabled, clicking "立即提炼" in Memory Hub
+    # automatically uses a zero-API-key ephemeral DSH session running your chosen `memoryModel`)
+    memoryDistiller:
+      enabled: false
+      # baseUrl: https://api.openai.com/v1
+      # apiKeyEnv: OPENAI_API_KEY
+      # model: gpt-4o-mini

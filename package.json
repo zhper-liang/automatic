@@ -1,0 +1,76 @@
+{
+  "name": "dsh-autopilot",
+  "version": "0.5.0",
+  "description": "Lightweight autopilot plugin for DeepSeek Harness (DSH): Hub-and-Spoke session routing, KV-safe context sync, ephemeral triage, Hermes-style 5-column Kanban, and dual-track File-First memory hub.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zhper-liang/automatic.git"
+  },
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "autopilot-push": "./scripts/autopilot-push.mjs"
+  },
+  "files": [
+    "lib",
+    "skills",
+    "scripts/autopilot-push.mjs",
+    "cordis.bundle.yml",
+    "cordis.patch.example.yml",
+    "docs/assets/banner.svg",
+    "README.en.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "autopilot",
+    "kanban",
+    "agent-memory"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build:host": "node scripts/build-host.mjs",
+    "build:client": "node scripts/build-client.mjs",
+    "build": "npm run build:host && npm run build:client",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test",
+    "push": "node scripts/autopilot-push.mjs",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.bundle.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-agent": "*",
+    "@deepseek-ai/dsh-session": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/dsh-agent": { "optional": true },
+    "@deepseek-ai/dsh-session": { "optional": true }
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.0"
+  },
+  "license": "MIT"
+}
