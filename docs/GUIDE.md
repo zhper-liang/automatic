@@ -10,10 +10,13 @@
 - **DeepSeek Harness (DSH)**：`>= 0.2.2-rc.5`
 
 ```sh
-# 方式 A：安装离线 .tgz 包（在克隆的仓库中运行 npm ci && npm pack 生成）
-# dsh plugin --profile web add /path/to/dsh-autopilot-0.5.0.tgz
+# 从 npm 安装
+dsh plugin --profile web add @zhper-liang/dsh-autopilot
 
-# 方式 B：从源码仓库克隆并本地挂载
+# 安装离线包（在克隆的仓库中运行 npm ci && npm pack 生成）
+# dsh plugin --profile web add /path/to/zhper-liang-dsh-autopilot-0.5.0.tgz
+
+# 从源码仓库克隆并本地挂载
 git clone https://github.com/zhper-liang/automatic.git
 cd automatic
 # 仓库已附带预构建的 lib/index.js 与 lib/client.js；如修改了源码，先执行构建：

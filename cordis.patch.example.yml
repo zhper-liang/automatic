@@ -1,11 +1,11 @@
 # Example DSH profile patch (cordis.patch.yml)
 # Recommended installation (enables BOTH host backend and web Kanban UI):
 #   dsh plugin --profile web add /path/to/dsh-autopilot
-# That automatically mounts cordis.bundle.yml with bare package name "dsh-autopilot".
+# That automatically mounts cordis.bundle.yml with package name "@zhper-liang/dsh-autopilot".
 # Use this id-targeted block in ~/.dsh/profiles/web/cordis.patch.yml only to override defaults:
 
 - id: dsh-autopilot
-  name: dsh-autopilot
+  name: "@zhper-liang/dsh-autopilot"
   config:
     # Plain folder storing tasks.json, settings.json, inbox.json, and memory/
     stateDir: ~/.dsh/autopilot

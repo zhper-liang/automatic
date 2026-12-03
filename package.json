@@ -1,5 +1,5 @@
 {
-  "name": "dsh-autopilot",
+  "name": "@zhper-liang/dsh-autopilot",
   "version": "0.5.0",
   "description": "Lightweight autopilot plugin for DeepSeek Harness (DSH): Hub-and-Spoke session routing, KV-safe context sync, ephemeral triage, Hermes-style 5-column Kanban, and dual-track File-First memory hub.",
   "type": "module",

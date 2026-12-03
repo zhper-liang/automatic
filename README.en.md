@@ -52,7 +52,7 @@ The moment you juggle **5 codebases, 3 background experiments, and a dozen spont
 4. **Babysitting Your Own Assistant**: Picking directories, selecting models, writing background briefs, wiring cron jobs—you hired an assistant, yet somehow became its full-time project manager.
 
 > [!IMPORTANT]
-> **Meet `Automatic` (plugin package: `dsh-autopilot`).**
+> **Meet `Automatic` (npm package: `@zhper-liang/dsh-autopilot`).**
 >
 > Built around a **1 Invisible Master Orchestrator → Isolated Workspaces → Parallel Worker Sessions** Hub-and-Spoke architecture, combining Anthropic's *Building Always-On Agents* primitives, **KV-Safe Frozen Prefixes**, **Ephemeral Budget Triage**, and a **File-First Dual-Track Memory Hub**—with **zero external runtime dependencies** and native DeepSeek Harness UI integration.
 
@@ -170,23 +170,29 @@ flowchart TB
 
 Requires **Node.js `>= 22.19.0`** (Node 24 recommended) and **DeepSeek Harness `>= 0.2.2-rc.5`**. Prebuilt host & browser bundles (`lib/index.js` + `lib/client.js`) are checked in—**clone, mount, and go with zero runtime dependencies**.
 
-### 1. Install & Mount into DSH
+### 1. Install from the DSH interface
+
+1. In the DeepSeek Harness sidebar, open **Plugins** and click **Add Plugin**.
+2. Paste the npm package name below and click **Install**. If the mainland China mirror cannot find the package yet, switch **Install source** to the **official npm registry**.
+
+   ```text
+   @zhper-liang/dsh-autopilot
+   ```
+
+3. Select **Enable now** if prompted. Look for **Master Assistant** and **Kanban** in the sidebar. Restart the current DSH instance if prompted.
+
+You can also paste the GitHub repository URL, `https://github.com/zhper-liang/automatic`, into the same field.
+
+<details>
+<summary>Terminal install (Web profile)</summary>
 
 ```sh
-# Option A: Clone this repository and mount directly (bare package mount loads both host & web UI)
-git clone https://github.com/zhper-liang/automatic.git
-cd automatic
-dsh plugin --profile web add "$(pwd)"
-
-# Option B: Install from an offline tarball (run npm ci && npm pack in the clone to build it)
-# dsh plugin --profile web add /path/to/dsh-autopilot-0.5.0.tgz
-
-# Option C: Local symlink for live development
-# dsh plugin --profile web add "link:$(pwd)"
+dsh plugin --profile web add @zhper-liang/dsh-autopilot --registry=https://registry.npmjs.org/
 ```
 
-> [!TIP]
-> Almost every setting is editable live inside the Kanban UI. To preset defaults (`quietHours`, `heartbeatMinutes`, phone push Outbox, etc.), see [cordis.patch.example.yml](./cordis.patch.example.yml) and override under `id: dsh-autopilot` in `~/.dsh/profiles/web/cordis.patch.yml`.
+See the [deployment guide](./docs/GUIDE.md) for local, offline, and development installs.
+
+</details>
 
 ### 2. First 60 Seconds Inside DSH
 
@@ -225,7 +231,7 @@ npm run push -- --candidate "Training logs always live under /data/logs" --layer
 <summary><strong>Expand Repository Layout & Local Dev Commands</strong></summary>
 
 ```text
-automatic/                            # Repository root (package name: dsh-autopilot)
+automatic/                            # Repository root (npm package: @zhper-liang/dsh-autopilot)
 ├── LICENSE                           # MIT License
 ├── README.md                         # Chinese homepage (default)
 ├── README.en.md                      # English homepage

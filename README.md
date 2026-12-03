@@ -52,7 +52,7 @@
 4. **反向打工陷阱**：每次都得自己挑工作区、配模型、写提示词、盯定时任务——本想请个管家，结果自己成了 AI 的全职项目经理。
 
 > [!IMPORTANT]
-> **今天，把这些繁琐全部交给 `Automatic`（插件包名 `dsh-autopilot`）。**
+> **今天，把这些繁琐全部交给 `Automatic`（npm 包名 `@zhper-liang/dsh-autopilot`）。**
 >
 > 以 **「1 个隐身总管 → 多个物理隔离工作区 → 多并行子会话」** 的 Hub-and-Spoke 架构为核心，结合 Anthropic《Building Always-On Agents》五原语、**KV-Safe 压缩间前缀冻结**、**便宜模型一次性分诊** 与 **File-First 双轨记忆中心**——**零外部运行时依赖，双端原生融入 DeepSeek Harness 界面。**
 
@@ -170,23 +170,29 @@ flowchart TB
 
 需要 **Node.js `>= 22.19.0`**（推荐 Node 24）与 **DeepSeek Harness `>= 0.2.2-rc.5`**。仓库已附带预构建的双端产物（`lib/index.js` + `lib/client.js`），**克隆即装、零运行时依赖**。
 
-### 1. 安装并挂载到 DSH
+### 1. 在 DSH 界面安装
+
+1. 在 DeepSeek Harness 左侧栏打开 **插件**，点击 **添加插件**。
+2. 粘贴下面的 npm 包名，点击 **安装**。如果中国大陆镜像源还查不到这个包，从 **安装源** 切到 **npm 官方源**。
+
+   ```text
+   @zhper-liang/dsh-autopilot
+   ```
+
+3. 安装后如有 **立即启用** 提示，点击启用。侧栏出现 **总管助理** 和 **看板** 后即可使用。如果 DSH 提示需要重启，重启当前实例。
+
+也可以在同一个输入框粘贴 GitHub 仓库地址 `https://github.com/zhper-liang/automatic`。
+
+<details>
+<summary>终端安装（Web profile）</summary>
 
 ```sh
-# 方式 A：从本仓库克隆并一键挂载（裸包名挂载将同时启用后端引擎与前端看板 UI）
-git clone https://github.com/zhper-liang/automatic.git
-cd automatic
-dsh plugin --profile web add "$(pwd)"
-
-# 方式 B：安装离线 .tgz 包（在克隆的仓库中运行 npm ci && npm pack 生成）
-# dsh plugin --profile web add /path/to/dsh-autopilot-0.5.0.tgz
-
-# 方式 C：本地软链热开发模式
-# dsh plugin --profile web add "link:$(pwd)"
+dsh plugin --profile web add @zhper-liang/dsh-autopilot --registry=https://registry.npmjs.org/
 ```
 
-> [!TIP]
-> 绝大多数设置都可在看板 UI 中实时修改；如需预设默认值（例如 `quietHours`、`heartbeatMinutes`、手机推送 Outbox），参考 [cordis.patch.example.yml](./cordis.patch.example.yml) 在 `~/.dsh/profiles/web/cordis.patch.yml` 中覆盖即可。
+本地目录、离线包和开发安装见[部署与使用指南](./docs/GUIDE.md)。
+
+</details>
 
 ### 2. 第一次打开这样用（4 步解锁完全体）
 
@@ -225,7 +231,7 @@ npm run push -- --candidate "训练日志统一归档在 /data/logs" --layer pro
 <summary><strong>展开查看项目目录结构与本地开发命令</strong></summary>
 
 ```text
-automatic/                            # 仓库目录（包名: dsh-autopilot）
+automatic/                            # 仓库目录（npm 包名: @zhper-liang/dsh-autopilot）
 ├── LICENSE                           # MIT 开源许可证
 ├── README.md                         # 中文首页（默认）
 ├── README.en.md                      # English Homepage

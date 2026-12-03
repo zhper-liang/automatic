@@ -440,7 +440,8 @@ test('scripts/autopilot-push.mjs enqueues deduplicated inbox events and stages m
 
 test('packaged lib/index.js, skills, and CLI run cleanly inside node_modules without src/', () => {
   const sandbox = mkdtempSync(join(tmpdir(), 'dsh-autopilot-pkg-'));
-  const pkgDir = join(sandbox, 'node_modules', 'dsh-autopilot');
+  const packageName = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8')).name as string;
+  const pkgDir = join(sandbox, 'node_modules', packageName);
   const stateDir = join(sandbox, 'state');
   try {
     mkdirSync(join(pkgDir, 'scripts'), { recursive: true });
@@ -459,8 +460,8 @@ test('packaged lib/index.js, skills, and CLI run cleanly inside node_modules wit
           `
             import { existsSync } from 'node:fs';
             import { fileURLToPath } from 'node:url';
-            const mod = await import('dsh-autopilot');
-            const clientPath = fileURLToPath(import.meta.resolve('dsh-autopilot/client'));
+            const mod = await import(${JSON.stringify(packageName)});
+            const clientPath = fileURLToPath(import.meta.resolve(${JSON.stringify(packageName + '/client')}));
             const skills = mod.listBundledSkills();
             console.log(JSON.stringify({
               name: mod.name,
