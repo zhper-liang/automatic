@@ -529,7 +529,7 @@ test('dual timers, snooze wakeups, and Start Quiet respect quietHours', async ()
   const dir = mkdtempSync(join(tmpdir(), 'dsh-autopilot-hb-'));
   try {
     const { ctx } = createFakeDshContext();
-    let currentTime = new Date('2026-12-01T23:30:00+08:00');
+    let currentTime = new Date('2026-12-01T23:30:00');
     const webhookCalls: Array<{ url: string; body: string }> = [];
 
     const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -562,14 +562,14 @@ test('dual timers, snooze wakeups, and Start Quiet respect quietHours', async ()
     await app.router.createTask({
       title: '给导师发周报邮件',
       prompt: '先按上周格式起草一份周报邮件',
-      nextNudgeAt: '2026-12-01T22:00:00+08:00',
+      nextNudgeAt: new Date('2026-12-01T22:00:00').toISOString(),
     });
 
     const snoozed = await app.router.createTask({
       title: '明天提醒我看训练曲线',
       prompt: '检查 loss',
       startMode: 'later',
-      nextNudgeAt: '2026-12-02T09:00:00+08:00',
+      nextNudgeAt: new Date('2026-12-02T09:00:00').toISOString(),
     });
     assert.equal(snoozed.column, 'later');
 
@@ -589,7 +589,7 @@ test('dual timers, snooze wakeups, and Start Quiet respect quietHours', async ()
     assert.equal(blockedPush.reason, 'quiet-hours');
 
     // 2) Next morning (09:00) -> follow-up, standing schedule, AND snoozed wakeup fire cleanly.
-    currentTime = new Date('2026-12-02T09:00:00+08:00');
+    currentTime = new Date('2026-12-02T09:00:00');
     const morningTick = await app.heartbeat.tick();
     assert.equal(morningTick.nudgedTaskIds.length, 1);
     assert.deepEqual(morningTick.wokenSnoozedIds, [snoozed.id]);
@@ -1126,7 +1126,7 @@ test('triage column and task-bound recurring schedule lifecycle over HTTP', asyn
 test('HeartbeatEngine gatekeeper: quietHours allows 0-token snooze, skips running workers, clears one-shot nextNudgeAt, supports wake_worker & HTTP nudge', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-autopilot-gatekeeper-'));
   const { ctx, agents } = createFakeDshContext();
-  let currentTime = new Date('2026-12-03T23:30:00+08:00');
+  let currentTime = new Date('2026-12-03T23:30:00');
 
   const app = createAutopilot(ctx, {
     stateDir: dir,
@@ -1147,7 +1147,7 @@ test('HeartbeatEngine gatekeeper: quietHours allows 0-token snooze, skips runnin
       title: '夜间静默浮回看板',
       prompt: '提醒我看一眼',
       startMode: 'later',
-      nextNudgeAt: '2026-12-03T23:15:00+08:00',
+      nextNudgeAt: new Date('2026-12-03T23:15:00').toISOString(),
     });
 
     // 2) Auto-wake worker snooze due at 23:20 is held during quietHours, wakes at 09:00
@@ -1155,7 +1155,7 @@ test('HeartbeatEngine gatekeeper: quietHours allows 0-token snooze, skips runnin
       title: '到点自动拉起子会话',
       prompt: '重新检查构建结果',
       startMode: 'later',
-      nextNudgeAt: '2026-12-03T23:20:00+08:00',
+      nextNudgeAt: new Date('2026-12-03T23:20:00').toISOString(),
       snoozeAction: 'wake_worker',
     });
 
@@ -1163,12 +1163,12 @@ test('HeartbeatEngine gatekeeper: quietHours allows 0-token snooze, skips runnin
     const oneShotTask = await app.router.createTask({
       title: '一次性跟进任务',
       prompt: '检查进度',
-      nextNudgeAt: '2026-12-03T22:00:00+08:00',
+      nextNudgeAt: new Date('2026-12-03T22:00:00').toISOString(),
     });
     const busyTask = await app.router.createTask({
       title: '正在运行的忙碌任务',
       prompt: '跑长耗时实验',
-      nextNudgeAt: '2026-12-03T22:00:00+08:00',
+      nextNudgeAt: new Date('2026-12-03T22:00:00').toISOString(),
     });
     agents.get(busyTask.sessionId)!.status = 'running';
 
@@ -1180,7 +1180,7 @@ test('HeartbeatEngine gatekeeper: quietHours allows 0-token snooze, skips runnin
     assert.equal(app.router.getTaskView(autoWakeTask.id)!.column, 'later');
 
     // Morning tick (09:00) via HTTP POST /api/autopilot/heartbeat/nudge
-    currentTime = new Date('2026-12-04T09:00:00+08:00');
+    currentTime = new Date('2026-12-04T09:00:00');
     const nudgeRes = await fetch(`http://127.0.0.1:${port}/api/autopilot/heartbeat/nudge`, { method: 'POST' });
     assert.equal(nudgeRes.status, 200);
     const { result: morningResult } = (await nudgeRes.json()) as {
@@ -1197,7 +1197,7 @@ test('HeartbeatEngine gatekeeper: quietHours allows 0-token snooze, skips runnin
 
     // One-shot nextNudgeAt MUST be cleared so advancing 5 hours does NOT infinitely re-nudge it.
     assert.equal(app.store.getTask(oneShotTask.id)!.nextNudgeAt, undefined);
-    currentTime = new Date('2026-12-04T14:00:00+08:00');
+    currentTime = new Date('2026-12-04T14:00:00');
     agents.get(busyTask.sessionId)!.status = 'idle';
     const afternoonResult = await app.heartbeat.tick();
     assert.deepEqual(afternoonResult.nudgedTaskIds, [busyTask.id]);
