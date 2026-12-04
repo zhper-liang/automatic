@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Version-v0.5.0-0EA5E9?style=flat-square&logoColor=white" alt="Version v0.5.0" />
+  <img src="https://img.shields.io/badge/Version-v0.5.1-0EA5E9?style=flat-square&logoColor=white" alt="Version v0.5.1" />
   <img src="https://img.shields.io/badge/DeepSeek_Harness-%3E%3D%200.2.2--rc.5-6366F1?style=flat-square" alt="DSH 0.2.2-rc.5+" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D%2022.19-10B981?style=flat-square&logo=node.js&logoColor=white" alt="Node 22.19+" />
   <img src="https://img.shields.io/badge/Runtime_Deps-0-0F172A?style=flat-square" alt="Zero Runtime Dependencies" />

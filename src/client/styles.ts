@@ -1206,6 +1206,8 @@ const CSS_TEXT = `
 }
 `;
 
+declare const __DSH_PLUGIN_ID__: string | undefined;
+
 export function ensureAutopilotStyles(): () => void {
   if (typeof document === 'undefined' || !document.head) {
     return () => {};
@@ -1214,7 +1216,7 @@ export function ensureAutopilotStyles(): () => void {
   if (!el) {
     el = document.createElement('style');
     el.id = STYLE_ELEMENT_ID;
-    el.setAttribute('data-plugin', 'dsh-autopilot');
+    el.setAttribute('data-plugin', typeof __DSH_PLUGIN_ID__ === 'string' ? __DSH_PLUGIN_ID__ : 'dsh-autopilot');
     document.head.appendChild(el);
   }
   el.textContent = CSS_TEXT;

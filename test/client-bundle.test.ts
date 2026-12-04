@@ -70,8 +70,14 @@ test('lib/client.js wraps window.__ModuleLoader__.load cleanly and registers DSH
       clearTimeout,
     });
 
+    const packageName = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8')).name as string;
+    const bundleYml = readFileSync(join(rootDir, 'cordis.bundle.yml'), 'utf8');
     assert.ok(registeredModule, 'window.__ModuleLoader__.load should be called');
-    assert.equal(registeredModule.id, 'dsh-autopilot');
+    assert.equal(registeredModule.id, packageName);
+    assert.ok(
+      bundleYml.includes(`name: "${packageName}"`) || bundleYml.includes(`name: ${packageName}`),
+      'cordis.bundle.yml must mount the exact package.json name',
+    );
 
     const requestedExternals: string[] = [];
     const exports = registeredModule.factory((specifier) => {
