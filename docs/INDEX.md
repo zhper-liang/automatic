@@ -27,7 +27,8 @@
 | **Event Inbox 队列** | [src/inbox.ts](../src/inbox.ts) | `EventInbox`：`inbox.json` 持久队列、`dedupeKey` 去重、串行批量消费 | ✅ 已实现 |
 | **外部事件与记忆投递 CLI** | [scripts/autopilot-push.mjs](../scripts/autopilot-push.mjs) | 零依赖 Node CLI（`autopilot-push` / `npm run push`），基于编译产物 `lib/index.js` 支持本地写文件或 HTTP 直投运行中 DSH | ✅ 已实现 |
 | **手机推送 Outbox** | [src/notify.ts](../src/notify.ts) | `sendPhoneNotification`（Bark / ntfy / 飞书 / Generic）与 `isQuietTime` | ⏸️ 接口就绪，默认不启用 |
-| **双端构建与包清单** | [scripts/build-host.mjs](../scripts/build-host.mjs)、[scripts/build-client.mjs](../scripts/build-client.mjs)、[cordis.bundle.yml](../cordis.bundle.yml)、[package.json](../package.json)、[LICENSE](../LICENSE) | `esbuild` 分别输出宿主纯 ESM 入口 [lib/index.js](../lib/index.js) 与 DSH 浏览器包 [lib/client.js](../lib/client.js)，声明 `bin`、`prepack`、`dsh.bundle.patch`、`dsh.client` 与 `skills` 分发目录 | ✅ 已实现 |
+| **双端构建与包清单** | [scripts/build-host.mjs](../scripts/build-host.mjs)、[scripts/build-client.mjs](../scripts/build-client.mjs)、[cordis.bundle.yml](../cordis.bundle.yml)、[package.json](../package.json)、[LICENSE](../LICENSE) | `esbuild` 分别输出宿主纯 ESM 入口 [lib/index.js](../lib/index.js) 与 DSH 浏览器包 [lib/client.js](../lib/client.js)，声明 `bin`、`check`、`prepack`、`dsh.bundle.patch`、`dsh.client` 与 `skills` 分发目录 | ✅ 已实现 |
+| **CI/CD 自动化工作流** | [.github/workflows/ci.yml](../.github/workflows/ci.yml)、[.github/workflows/release.yml](../.github/workflows/release.yml) | Node 22/24 双矩阵构建与 `lib/` 一致性校验、`v*` Tag 自动校验版本号、打 `.tgz` 冒烟测试并发布 npm & GitHub Release | ✅ 已实现 |
 | **客户端入口与实时状态** | [src/client/index.tsx](../src/client/index.tsx)、[src/client/api.ts](../src/client/api.ts)、[src/client/store.ts](../src/client/store.ts)、[src/client/styles.ts](../src/client/styles.ts)、[src/client/types.ts](../src/client/types.ts)、[src/client/react-shim.d.ts](../src/client/react-shim.d.ts) | 侧栏双入口（`总管助理` `order: -101` + `看板` `order: -100`）、SSE 实时同步、工作区记忆与 5 秒撤销、DSH 原生 `--dsw-alias-*` 主题样式表 | ✅ 已实现 |
 | **工作台、5 列看板、抽屉与浮层** | [AutopilotWorkbench.tsx](../src/client/components/AutopilotWorkbench.tsx)、[KanbanBoard.tsx](../src/client/components/KanbanBoard.tsx)、[TaskCard.tsx](../src/client/components/TaskCard.tsx)、[TaskDrawer.tsx](../src/client/components/TaskDrawer.tsx)、[CreateTaskModal.tsx](../src/client/components/CreateTaskModal.tsx)、[RightDockKanban.tsx](../src/client/components/RightDockKanban.tsx)、[SidebarItems.tsx](../src/client/components/SidebarItems.tsx)、[GlobalOverlay.tsx](../src/client/components/GlobalOverlay.tsx)、[Icons.tsx](../src/client/components/Icons.tsx)、[helpers.ts](../src/client/components/helpers.ts) | 顶栏 KV 遥测徽标、默认配置 4 模型自选（总管/子任务/分诊/记忆）与默认勾选技能、侧栏隐藏总管与 `triage/distill` 临时行、5 列空列折叠、`BoardSwitcher`、搜索、`Nudge`、Hermes 对齐 **Side Drawer 抽屉**与 4 模式新建弹窗 | ✅ 已实现 |
 | **记忆中心 UI（Magpie 对齐）** | [src/client/components/MemoryHub.tsx](../src/client/components/MemoryHub.tsx) | `long_term/` 脏改动安全审计告警条（Diff / 一键回滚 / 确认 Commit）、工作区 `profile.md` 状态与一键生成提案、记忆模型自选、双轨 `.md` 索引树 + 在线编辑、`inbox/pending/` 审批流、免 Key 立即提炼与整理去重 | ✅ 已实现 |
@@ -49,6 +50,7 @@
 | [docs/ARCHITECTURE.md](./ARCHITECTURE.md) | v0.5 双端分层架构、三级唤醒与分诊数据流、KV-Safe 上下文冻结与隐身内部工作区 | ✅ 最新 |
 | [docs/CONVENTIONS.md](./CONVENTIONS.md) | 代码规范、DSH `0.2.2-rc.5` 运行时铁律、双轨记忆/KV 冻结与前端构建约束 | ✅ 最新 |
 | [docs/GUIDE.md](./GUIDE.md) | 部署挂载、v0.5 日常使用、4 模型自选、KV 遥测核验、CLI/HTTP 外部投递与自检命令 | ✅ 最新 |
+| [docs/RELEASE.md](./RELEASE.md) | GitHub Actions CI/CD、版本升级与公开分支同步 5 步流、本机 DSH 升级及高频发布排障 | ✅ 最新 |
 
 ---
 

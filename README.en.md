@@ -304,6 +304,7 @@ npm test
 | [Dual-Track Memory Spec (MEMORY_CONTEXT.md)](./docs/MEMORY_CONTEXT.md) | `long_term/` × `runtime/` × `inbox/` layout, permission matrix & engineering pitfalls |
 | [System Architecture (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | Dual-end layering, 3-tier wakeup flow, invisible internal sessions & Magpie/Hermes boundaries |
 | [Engineering Conventions (CONVENTIONS.md)](./docs/CONVENTIONS.md) | DSH `0.2.2-rc.5` runtime invariants, concurrency safety & release gates |
+| [Update & Release Playbook (RELEASE.md)](./docs/RELEASE.md) | GitHub Actions CI/CD, 5-step release workflow, local DSH upgrade & rollback guide |
 | [Code & Module Index (INDEX.md)](./docs/INDEX.md) | 1-minute map of every source module, bundled skill & runtime state directory |
 
 ## Feedback and Contributions

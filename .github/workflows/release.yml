@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run full release checks & pack without publishing to npm / GitHub Releases'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Verify, Publish npm & Create GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dev dependencies
+        run: npm ci
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [ "v${PKG_VER}" != "${TAG_NAME}" ]; then
+            echo "::error::Tag ${TAG_NAME} does not match package.json version v${PKG_VER}."
+            exit 1
+          fi
+
+      - name: Run full release checks (typecheck + build + test)
+        run: npm run check
+
+      - name: Ensure prebuilt lib/ bundles match source
+        run: |
+          if ! git diff --exit-code -- lib/index.js lib/client.js; then
+            echo "::error::lib/index.js or lib/client.js drifted from src/. Run 'npm run build' and commit before tagging."
+            exit 1
+          fi
+
+      - name: Pack tarball & smoke-test node_modules install
+        id: pack
+        run: |
+          TARBALL=$(npm pack --silent | tail -n 1)
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+          PKG_NAME=$(node -p "require('./package.json').name")
+          PKG_VER=$(node -p "require('./package.json').version")
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+          rm -rf /tmp/release-smoke
+          mkdir -p "/tmp/release-smoke/node_modules/${PKG_NAME}"
+          tar -xzf "${TARBALL}" -C "/tmp/release-smoke/node_modules/${PKG_NAME}" --strip-components=1
+          (
+            cd /tmp/release-smoke
+            PKG_NAME="${PKG_NAME}" node --input-type=module -e "
+              import { existsSync } from 'node:fs';
+              import { fileURLToPath } from 'node:url';
+              const pkgName = process.env.PKG_NAME;
+              const mod = await import(pkgName);
+              const client = fileURLToPath(import.meta.resolve(pkgName + '/client'));
+              const skills = mod.listBundledSkills().map((s) => s.name);
+              if (mod.name !== 'dsh-autopilot' || !existsSync(client) || !skills.includes('autopilot-memory')) {
+                throw new Error('Smoke test failed');
+              }
+              console.log('Release smoke test OK:', pkgName, skills);
+            "
+          )
+
+      - name: Publish to npm
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+          fi
+          npm publish --access public --provenance --registry=https://registry.npmjs.org/
+
+      - name: Create GitHub Release with offline tarball
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" "${{ steps.pack.outputs.tarball }}" \
+            --title "Automatic ${GITHUB_REF_NAME} (@zhper-liang/dsh-autopilot)" \
+            --generate-notes

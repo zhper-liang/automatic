@@ -10,4 +10,5 @@
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | 开发者 / 二次改造者 | v0.5 双端分层架构、三级唤醒与分诊数据流、KV-Safe 上下文冻结与隐身内部会话边界 |
 | [CONVENTIONS.md](./CONVENTIONS.md) | 开发者 / 维护者 | TypeScript 规范、DSH `0.2.2-rc.5` 运行时铁律、双轨记忆/KV 冻结/前端构建约定与提交门禁 |
 | [GUIDE.md](./GUIDE.md) | 首次部署 / 日常维护者 | DSH 挂载配置、v0.5 侧栏双入口、4 模型自选、KV 遥测核验、记忆中心审计/画像/免 Key 提炼与 CLI 外部投递 |
+| [RELEASE.md](./RELEASE.md) | 插件维护者 / 发布者 | GitHub Actions CI/CD 自动发版配置、版本升级与公开分支同步 5 步流程、本机升级与回滚排障 |
 | [INDEX.md](./INDEX.md) | 接手者 / 检索速查 | 当前 v0.5 全部磁盘源码、技能包、文档索引与运行时落盘目录说明 |

@@ -302,6 +302,7 @@ npm test
 | [双轨记忆定稿 (MEMORY_CONTEXT.md)](./docs/MEMORY_CONTEXT.md) | `long_term/` × `runtime/` × `inbox/` 目录规范、权限矩阵与工程避坑 |
 | [系统架构 (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | 双端分层架构、三级唤醒数据流、隐身内部会话与 Magpie / Hermes 模块边界 |
 | [开发规范 (CONVENTIONS.md)](./docs/CONVENTIONS.md) | DSH `0.2.2-rc.5` 运行时铁律、并发安全约束与提交门禁 |
+| [更新与发版指南 (RELEASE.md)](./docs/RELEASE.md) | GitHub Actions CI/CD 自动化发版、版本升级 5 步流、本机 DSH 更新与回滚排障 |
 | [代码与模块索引 (INDEX.md)](./docs/INDEX.md) | 一分钟定位全部源码、技能包与运行时落盘目录 |
 
 ## 反馈与贡献
