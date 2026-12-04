@@ -1,5 +1,7 @@
 import { useEffect } from 'react';
 import { AutopilotWorkbench } from './components/AutopilotWorkbench.tsx';
+import { AutopilotSettingsSection } from './components/AutopilotSettingsSection.tsx';
+import { CompassIcon } from './components/Icons.tsx';
 import { GlobalOverlay } from './components/GlobalOverlay.tsx';
 import { AutopilotHeaderAction, RightDockKanban, RightDockTabTitle } from './components/RightDockKanban.tsx';
 import { AutopilotPanelIcon, MasterPanelIcon, SessionRowDot } from './components/SidebarItems.tsx';
@@ -42,8 +44,8 @@ export function apply(ctx: DshClientContext): void {
     ctx.effect(
       () =>
         ctx.locale!.register(NS, {
-          zh: { masterPanel: '总管助理', panel: '看板', tabTitle: '总管看板' },
-          en: { masterPanel: 'Chief Assistant', panel: 'Kanban', tabTitle: 'Autopilot Board' },
+          zh: { settingsNav: '自动挡', masterPanel: '总管助理', panel: '看板（自动化任务）', tabTitle: '总管看板' },
+          en: { settingsNav: 'Autopilot', masterPanel: 'Chief Assistant', panel: 'Kanban (Automation)', tabTitle: 'Autopilot Board' },
         }),
       'dsh-autopilot: locale',
     );
@@ -88,6 +90,33 @@ export function apply(ctx: DshClientContext): void {
     layout?.selectPanel(PANEL_ID);
   };
 
+  const openMemoryFile = (relPath: string) => {
+    clientStore.openMemoryFile(relPath);
+    openWorkbench();
+    // Dismiss DSH Settings modal if open so the user lands straight on the Memory Hub file.
+    if (typeof window !== 'undefined' && typeof KeyboardEvent === 'function') {
+      try {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      } catch {
+        // Ignore in headless test environments.
+      }
+    }
+  };
+
+  ctx.slots.inject('settings.section', () =>
+    ctx.slots.register(
+      { name: 'settings.section', id: PANEL_ID, order: 50, locale: NS,
+        label: () => ctx.locale?.bind(NS)('settingsNav') ?? '自动挡' },
+      () => <AutopilotSettingsSection openMemoryFile={openMemoryFile} />,
+    ),
+  );
+  ctx.slots.inject('settings.section.icon', () =>
+    ctx.slots.register(
+      { name: 'settings.section.icon', id: PANEL_ID, locale: NS },
+      ({ size = 16 }: { size?: number }) => <CompassIcon size={size} />,
+    ),
+  );
+
   // Main panel 1: Kanban + Memory Workbench (opened by sidebar "看板")
   ctx.slots.inject('main', () =>
     ctx.slots.register(
@@ -112,7 +141,7 @@ export function apply(ctx: DshClientContext): void {
         id: PANEL_ID,
         order: -100,
         locale: NS,
-        label: () => ctx.locale?.bind(NS)('panel') ?? '看板',
+        label: () => ctx.locale?.bind(NS)('panel') ?? '看板（自动化任务）',
       },
       (props: { size?: number } & DshGlobalSlotProps) => <AutopilotPanelIcon {...props} />,
     ),

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
+import { formatRelativeScheduleTime } from '../../schedule.ts';
 import * as api from '../api.ts';
 import { clientStore, useAutopilotStore } from '../store.ts';
 import type { TranscriptTurn } from '../types.ts';
+import { DshFormCard, DshFormRow, DshSelect, type DshSelectGroup, type DshSelectOption } from './DshPrimitives.tsx';
 import {
   CheckIcon,
   ClockIcon,
@@ -14,6 +16,7 @@ import {
   TrashIcon,
   XIcon,
 } from './Icons.tsx';
+import { SkillPicker } from './SkillPicker.tsx';
 import {
   decodeModelKey,
   encodeModelKey,
@@ -22,6 +25,12 @@ import {
   formatTaskStatusLabel,
   shortPath,
 } from './helpers.ts';
+
+const PRIORITY_OPTIONS: DshSelectOption[] = [
+  { value: '0', label: '普通' },
+  { value: '1', label: '较高 (P1)' },
+  { value: '2', label: '紧急 (P2)' },
+];
 
 export function TaskDrawer({
   taskId,
@@ -41,7 +50,7 @@ export function TaskDrawer({
   const [cwd, setCwd] = useState('');
   const [priority, setPriority] = useState(0);
   const [modelKey, setModelKey] = useState('');
-  const [skillsText, setSkillsText] = useState('');
+  const [skills, setSkills] = useState<string[]>([]);
   const [deadline, setDeadline] = useState('');
 
   const [replyText, setReplyText] = useState('');
@@ -57,7 +66,7 @@ export function TaskDrawer({
     setCwd(task.cwd);
     setPriority(task.priority ?? 0);
     setModelKey(encodeModelKey(task.model));
-    setSkillsText((task.skills ?? []).join(', '));
+    setSkills((task.skills ?? []).filter((s) => s !== 'autopilot-memory'));
     setDeadline(task.deadline ?? '');
     setNotice(null);
   }, [task?.id, task?.updatedAt]);
@@ -85,13 +94,32 @@ export function TaskDrawer({
     };
   }, [task?.id, task?.updatedAt, task?.column]);
 
-  const workspaceOptions = useMemo(() => {
-    const set = new Set<string>();
-    if (task?.cwd) set.add(task.cwd);
-    for (const w of snapshot?.workspaces ?? []) if (w.path) set.add(w.path);
-    for (const w of catalog?.workspaces ?? []) if (w.path) set.add(w.path);
-    return [...set];
+  const workspaceOptions = useMemo<DshSelectOption[]>(() => {
+    const map = new Map<string, string>();
+    const add = (path?: string, label?: string) => {
+      if (!path?.trim() || map.has(path)) return;
+      map.set(path, label && label !== path ? `${label} (${shortPath(path)})` : shortPath(path));
+    };
+    if (task?.cwd) add(task.cwd);
+    for (const w of snapshot?.workspaces ?? []) add(w.path, w.title);
+    for (const w of catalog?.workspaces ?? []) add(w.path, w.title);
+    return [...map.entries()].map(([value, label]) => ({ value, label, description: value }));
   }, [task?.cwd, snapshot?.workspaces, catalog?.workspaces]);
+
+  const modelGroups = useMemo<DshSelectGroup[]>(() => {
+    const groups: DshSelectGroup[] = [{ label: '', options: [{ value: '', label: '跟随默认' }] }];
+    for (const g of catalog?.models?.groups ?? []) {
+      groups.push({
+        label: g.name || g.id,
+        options: g.models.map((m) => ({
+          value: `${g.id}/${m.id}`,
+          label: m.name || m.id,
+          description: `${g.id}/${m.id}`,
+        })),
+      });
+    }
+    return groups;
+  }, [catalog]);
 
   if (!task) return null;
 
@@ -100,6 +128,7 @@ export function TaskDrawer({
     : undefined;
 
   const isRecurring = task.schedule?.mode === 'recurring' && !task.schedule.paused;
+  const memorySkillActive = snapshot?.settings.memorySkillEnabled !== false;
 
   const run = async (fn: () => Promise<void>, feedback?: string) => {
     if (busy) return;
@@ -117,10 +146,6 @@ export function TaskDrawer({
 
   const handleSaveMeta = async () => {
     const model = modelKey ? decodeModelKey(modelKey) : undefined;
-    const skills = skillsText
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
     await run(async () => {
       await clientStore.updateTask(task.id, {
         title: title.trim() || task.title,
@@ -146,12 +171,7 @@ export function TaskDrawer({
 
   const handleDelete = async () => {
     if (!window.confirm(`确定删除任务「${task.title}」吗？`)) return;
-    await run(async () => {
-      if (boundNativeSchedule) {
-        await clientStore.deleteSchedule(boundNativeSchedule.id, boundNativeSchedule.updatedAt).catch(() => {});
-      }
-      await clientStore.deleteTask(task.id);
-    });
+    await run(() => clientStore.deleteTask(task.id));
   };
 
   return (
@@ -163,9 +183,8 @@ export function TaskDrawer({
       }}
     >
       <aside className="ap-drawer" aria-label="任务详情抽屉">
-        {/* Sticky Drawer Header */}
         <header className="ap-drawer-head">
-          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 5 }}>
             <input
               className="ap-drawer-title-input"
               value={title}
@@ -296,7 +315,7 @@ export function TaskDrawer({
             )}
           </div>
 
-          {/* Bound Schedule / Snooze Control (replaces standalone SchedulesTab) */}
+          {/* Bound Schedule / Snooze Control */}
           {(task.schedule || task.snoozedUntil) && (
             <div className="ap-drawer-sec">
               <div className="ap-drawer-sec-title">
@@ -304,21 +323,21 @@ export function TaskDrawer({
                 <span>时间绑定与自动化</span>
               </div>
               <div className="ap-subpanel">
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12.5, flexWrap: 'wrap' }}>
                   <strong>
                     {boundNativeSchedule
                       ? formatScheduleRule(boundNativeSchedule)
                       : task.schedule?.summary || '一次性定时唤醒'}
                   </strong>
-                  <span style={{ opacity: 0.72 }}>
+                  <span style={{ color: 'var(--dsw-alias-label-tertiary, gray)' }}>
                     {boundNativeSchedule
                       ? boundNativeSchedule.status === 'paused'
                         ? '已暂停'
-                        : `下次：${formatCompactTime(boundNativeSchedule.scheduledAt)}`
+                        : `下次：${formatRelativeScheduleTime(boundNativeSchedule.scheduledAt)}`
                       : task.snoozedUntil
                         ? `到期：${formatCompactTime(task.snoozedUntil)}`
                         : task.schedule?.nextRunAt
-                          ? `下次：${formatCompactTime(task.schedule.nextRunAt)}`
+                          ? `下次：${formatRelativeScheduleTime(task.schedule.nextRunAt)}`
                           : ''}
                   </span>
                 </div>
@@ -348,13 +367,17 @@ export function TaskDrawer({
                             nextActive,
                             boundNativeSchedule.updatedAt,
                           );
-                          await clientStore.updateTask(task.id, {
-                            schedule: { ...task.schedule!, paused: !nextActive },
-                          });
                         }, boundNativeSchedule.status === 'paused' ? '已恢复周期调度' : '已暂停周期调度')
                       }
                     >
                       {boundNativeSchedule.status === 'paused' ? '恢复调度' : '暂停调度'}
+                    </button>
+                    <button
+                      type="button"
+                      className="ap-btn ap-btn-sm ap-btn-ghost"
+                      onClick={() => clientStore.openScheduleDrawer(boundNativeSchedule.id)}
+                    >
+                      编辑规则 / 运行记录
                     </button>
                   </div>
                 )}
@@ -362,7 +385,7 @@ export function TaskDrawer({
             </div>
           )}
 
-          {/* Editable Description & Properties */}
+          {/* Editable Description & Properties (DSH native cards + DshSelect + SkillPicker) */}
           <div className="ap-drawer-sec">
             <div className="ap-drawer-sec-title">描述与属性</div>
             <textarea
@@ -373,52 +396,49 @@ export function TaskDrawer({
               onChange={(e) => setDescription(e.target.value)}
             />
 
-            <div className="ap-grid-2">
-              <div className="ap-field">
-                <label className="ap-label">工作区</label>
-                <select className="ap-select" value={cwd} onChange={(e) => setCwd(e.target.value)}>
-                  {workspaceOptions.map((w) => (
-                    <option key={w} value={w}>
-                      {shortPath(w)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="ap-field">
-                <label className="ap-label">优先级</label>
-                <select
-                  className="ap-select"
-                  value={priority}
-                  onChange={(e) => setPriority(Number(e.target.value))}
-                >
-                  <option value={0}>普通</option>
-                  <option value={1}>较高 (P1)</option>
-                  <option value={2}>紧急 (P2)</option>
-                </select>
-              </div>
-              <div className="ap-field">
-                <label className="ap-label">模型</label>
-                <select className="ap-select" value={modelKey} onChange={(e) => setModelKey(e.target.value)}>
-                  <option value="">跟随默认</option>
-                  {(catalog?.models?.groups ?? []).map((g) => (
-                    <optgroup key={g.id} label={g.name || g.id}>
-                      {g.models.map((m) => (
-                        <option key={`${g.id}/${m.id}`} value={`${g.id}/${m.id}`}>
-                          {g.id}/{m.id}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-              </div>
-              <div className="ap-field">
-                <label className="ap-label">技能（逗号分隔）</label>
-                <input
-                  className="ap-input"
-                  value={skillsText}
-                  onChange={(e) => setSkillsText(e.target.value)}
+            <DshFormCard>
+              <DshFormRow label="工作区">
+                <DshSelect
+                  variant="row"
+                  align="end"
+                  searchable
+                  ariaLabel="工作区"
+                  value={cwd}
+                  options={workspaceOptions}
+                  onChange={setCwd}
                 />
-              </div>
+              </DshFormRow>
+              <DshFormRow label="优先级">
+                <DshSelect
+                  variant="row"
+                  align="end"
+                  ariaLabel="优先级"
+                  value={String(priority)}
+                  options={PRIORITY_OPTIONS}
+                  onChange={(val) => setPriority(Number(val))}
+                />
+              </DshFormRow>
+              <DshFormRow label="模型">
+                <DshSelect
+                  variant="row"
+                  align="end"
+                  searchable
+                  ariaLabel="模型"
+                  value={modelKey}
+                  groups={modelGroups}
+                  onChange={setModelKey}
+                />
+              </DshFormRow>
+            </DshFormCard>
+
+            <div className="ap-field">
+              <label className="ap-label">任务技能</label>
+              <SkillPicker
+                selected={skills}
+                available={catalog?.skills ?? []}
+                memorySkillActive={memorySkillActive}
+                onChange={setSkills}
+              />
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
@@ -433,21 +453,17 @@ export function TaskDrawer({
             </div>
           </div>
 
-          {/* Deliverables */}
           {task.deliverables && task.deliverables.length > 0 && (
             <div className="ap-drawer-sec">
               <div className="ap-drawer-sec-title">交付物</div>
               <div className="ap-pills">
                 {task.deliverables.map((file) => (
-                  <span key={file} className="ap-pill">
-                    {file}
-                  </span>
+                  <span key={file} className="ap-pill">{file}</span>
                 ))}
               </div>
             </div>
           )}
 
-          {/* Quick follow-up composer */}
           {task.column !== 'done' && (
             <div className="ap-drawer-sec">
               <div className="ap-drawer-sec-title">
@@ -470,14 +486,13 @@ export function TaskDrawer({
             </div>
           )}
 
-          {/* Recent Session Tail */}
           {task.column !== 'triage' && (
             <div className="ap-drawer-sec">
               <div className="ap-drawer-sec-title">最近对话尾流</div>
               {loadingTail ? (
-                <div style={{ fontSize: 12, opacity: 0.7 }}>正在加载最近对话…</div>
+                <div className="ap-empty-hint">正在加载最近对话…</div>
               ) : turns.length === 0 ? (
-                <div style={{ fontSize: 12, opacity: 0.7 }}>暂无会话记录。</div>
+                <div className="ap-empty-hint">暂无会话记录。</div>
               ) : (
                 <div className="ap-tail-list">
                   {turns.map((turn, idx) => (

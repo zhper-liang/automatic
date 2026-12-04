@@ -2,8 +2,15 @@ import { useMemo } from 'react';
 import { clientStore, useAutopilotStore } from '../store.ts';
 import type { DshGlobalSlotProps } from '../types.ts';
 import { CompassIcon, ExternalLinkIcon, PlusIcon } from './Icons.tsx';
-import { NativePendingCard, TaskCard } from './TaskCard.tsx';
-import { collectNativePendingSessions, countNeedsYouTotal } from './helpers.ts';
+import { NativePendingCard, NativeScheduleCard, TaskCard } from './TaskCard.tsx';
+import {
+  countNeedsYouTotal,
+  parseNativePendingKey,
+  parseSessionMetaKey,
+  projectNativeSchedules,
+  selectNativePendingKey,
+  selectSessionMetaKey,
+} from './helpers.ts';
 
 export interface RightDockKanbanProps extends DshGlobalSlotProps {
   openSession: (sessionId: string) => void;
@@ -17,17 +24,39 @@ export function RightDockKanban({
   openWorkbench,
 }: RightDockKanbanProps) {
   const snapshot = useAutopilotStore((s) => s.snapshot);
-  const sessionList = useSessions ? useSessions((s) => s) : undefined;
-  const statusMap = useSessionStatus ? useSessionStatus((m) => m) : undefined;
+  const pendingKey = useSessionStatus ? useSessionStatus(selectNativePendingKey) : '';
+
+  const relevantSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (pendingKey) {
+      for (const row of pendingKey.split('\x1e')) {
+        const sid = row.split('\x1f')[0];
+        if (sid) ids.add(sid);
+      }
+    }
+    for (const sched of snapshot?.nativeSchedules ?? []) {
+      if (sched.target.kind === 'session') ids.add(sched.target.sessionId);
+      else if (sched.lastDelivery?.targetSessionId) ids.add(sched.lastDelivery.targetSessionId);
+    }
+    return [...ids].sort();
+  }, [pendingKey, snapshot?.nativeSchedules]);
+
+  const sessionMetaKey = useSessions
+    ? useSessions((s) => selectSessionMetaKey(s, relevantSessionIds))
+    : '';
+  const sessionList = useMemo(() => parseSessionMetaKey(sessionMetaKey), [sessionMetaKey]);
 
   const tasks = snapshot?.tasks ?? [];
   const needsTasks = useMemo(() => tasks.filter((t) => t.column === 'needs_you'), [tasks]);
   const runningTasks = useMemo(() => tasks.filter((t) => t.column === 'running'), [tasks]);
   const triageCount = useMemo(() => tasks.filter((t) => t.column === 'triage').length, [tasks]);
-  const laterCount = useMemo(() => tasks.filter((t) => t.column === 'later').length, [tasks]);
+  const schedules = useMemo(() => (snapshot ? projectNativeSchedules(snapshot, sessionList) : []), [snapshot, sessionList]);
+  const runningSchedules = useMemo(() => schedules.filter(({ item }) => item.executionActive), [schedules]);
+  const runningCount = runningTasks.length + runningSchedules.length;
+  const laterCount = tasks.filter((t) => t.column === 'later').length + schedules.length - runningSchedules.length;
   const nativePending = useMemo(
-    () => collectNativePendingSessions(statusMap, sessionList, tasks),
-    [statusMap, sessionList, tasks],
+    () => parseNativePendingKey(pendingKey, tasks, sessionList?.byId),
+    [pendingKey, tasks, sessionList],
   );
   const needsTotal = needsTasks.length + nativePending.length;
 
@@ -66,7 +95,14 @@ export function RightDockKanban({
             </button>
           )}
           {laterCount > 0 && (
-            <button type="button" className="ap-pill ap-pill-btn" onClick={openWorkbench}>
+            <button
+              type="button"
+              className="ap-pill ap-pill-btn"
+              onClick={() => {
+                clientStore.setActiveTab('automation');
+                openWorkbench();
+              }}
+            >
               已排期 {laterCount}
             </button>
           )}
@@ -89,12 +125,15 @@ export function RightDockKanban({
 
       <div className="ap-dock-sec-title" style={{ marginTop: 4 }}>
         <span className="ap-dot ap-dot-running" />
-        <span>运行中 ({runningTasks.length})</span>
+        <span>运行中 ({runningCount})</span>
       </div>
       {runningTasks.map((t) => (
         <TaskCard key={t.id} task={t} compact openSession={openSession} />
       ))}
-      {runningTasks.length === 0 && (
+      {runningSchedules.map((schedule) => (
+        <NativeScheduleCard key={schedule.item.id} schedule={schedule} openSession={openSession} />
+      ))}
+      {runningCount === 0 && (
         <div className="ap-empty-hint">暂无运行中的子任务。</div>
       )}
     </div>
@@ -111,20 +150,17 @@ export function RightDockTabTitle() {
 }
 
 export function AutopilotHeaderAction({
-  useSessions,
   useSessionStatus,
   onOpenDock,
 }: DshGlobalSlotProps & { onOpenDock: () => void }) {
-  const snapshot = useAutopilotStore((s) => s.snapshot);
-  const sessionList = useSessions ? useSessions((s) => s) : undefined;
-  const statusMap = useSessionStatus ? useSessionStatus((m) => m) : undefined;
+  const tasks = useAutopilotStore((s) => s.snapshot?.tasks);
+  const pendingKey = useSessionStatus ? useSessionStatus(selectNativePendingKey) : '';
 
-  const tasks = snapshot?.tasks ?? [];
-  const nativePending = useMemo(
-    () => collectNativePendingSessions(statusMap, sessionList, tasks),
-    [statusMap, sessionList, tasks],
-  );
-  const count = countNeedsYouTotal(tasks, nativePending);
+  const count = useMemo(() => {
+    const list = tasks ?? [];
+    const nativePending = parseNativePendingKey(pendingKey, list);
+    return countNeedsYouTotal(list, nativePending);
+  }, [pendingKey, tasks]);
 
   return (
     <button

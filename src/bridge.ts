@@ -2,10 +2,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { HeartbeatEngine } from './heartbeat.ts';
 import type { EventInbox } from './inbox.ts';
 import type { MemoryManager } from './memory.ts';
-import { extractTurns, type SessionRouter } from './router.ts';
+import type { SessionRouter } from './router.ts';
+import { formatScheduleRule, isOneShotSchedule } from './schedule.ts';
 import { listBundledSkills } from './skills.ts';
 import { isOpenTask, normalizeProjectCwd, stripUndefined, type AutopilotStore } from './store.ts';
-import { isDistillSessionId, isTriageSessionId } from './triage.ts';
 import type {
   AutopilotSettings,
   DshContext,
@@ -27,6 +27,14 @@ class HttpError extends Error {
   constructor(status: number, message: string) {
     super(message);
     this.status = status;
+  }
+}
+
+function checkScheduleResult(result: unknown, allowMissing = false) {
+  if (result && typeof result === 'object' && 'code' in result) {
+    const code = String(result.code);
+    if (allowMissing && code === 'schedule_not_found') return;
+    throw new HttpError(code === 'schedule_not_found' ? 404 : 409, code);
   }
 }
 
@@ -252,8 +260,14 @@ export class AutopilotBridge {
         sendJson(res, error.status, { error: error.message });
         return;
       }
+      const explicitStatus =
+        error && typeof error === 'object' && 'status' in error && typeof (error as { status?: unknown }).status === 'number'
+          ? (error as { status: number }).status
+          : undefined;
       const message = error instanceof Error ? error.message : String(error);
-      const status = /not found/i.test(message) ? 404 : /required|invalid|non-empty/i.test(message) ? 400 : 500;
+      const status =
+        explicitStatus ??
+        (/not found/i.test(message) ? 404 : /required|invalid|non-empty/i.test(message) ? 400 : 500);
       sendJson(res, status, { error: message });
     }
   }
@@ -273,15 +287,39 @@ export class AutopilotBridge {
     }
 
     if (method === 'GET' && subPath === '/snapshot') {
-      const tasks = router.listTaskViews();
+      const svc = this.options.getScheduleService?.() ?? getOptionalService(this.options.ctx, 'schedule');
+      const catalog = svc ? await svc.catalog() : [];
+      const byId = new Map(catalog.map((entry) => [entry.id, entry]));
+      const boundIds = new Set<string>();
+      const tasks = router.listTaskViews().map((task) => {
+        const id = task.schedule?.scheduleId;
+        if (!task.schedule || !id) return task;
+        boundIds.add(id);
+        if (!svc) return task;
+        const entry = byId.get(id);
+        const active = Boolean(entry?.executionActive);
+        return {
+          ...task,
+          ...(active && task.column === 'later' ? { column: 'running' as const } : {}),
+          schedule: {
+            ...task.schedule,
+            nextRunAt: entry?.status === 'active' ? entry.scheduledAt : undefined,
+            paused: entry?.status !== 'active',
+            summary: entry ? formatScheduleRule(entry) : task.schedule.summary,
+            executionActive: active,
+          },
+        };
+      });
+      const nativeSchedules = catalog.filter((entry) => !boundIds.has(entry.id) && entry.status !== 'ended');
       sendJson(res, 200, {
         masterSessionId: router.masterSessionId,
         masterCwd: router.masterCwd,
         defaultCwd: router.defaultCwd,
         workspaces: router.listWorkspaces(tasks.filter(isOpenTask)),
         tasks,
+        nativeSchedules,
         settings: store.readSettings(),
-        telemetry: router.getMasterTelemetry().summary,
+        telemetry: router.getMasterTelemetrySummary(),
         memory: {
           candidates: memory.listCandidates(),
           formal: memory.listFormal(),
@@ -308,6 +346,18 @@ export class AutopilotBridge {
 
     if (method === 'GET' && subPath === '/catalog') {
       await this.handleCatalog(url, res);
+      return;
+    }
+
+    if (subPath === '/bootstrap' && method === 'GET') {
+      sendJson(res, 200, await router.getBootstrapStatus());
+      return;
+    }
+    if (subPath === '/bootstrap' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const status = await router.runBootstrap({ generateMissingProfiles: body.generateMissingProfiles === true, ensureMaster: body.ensureMaster === true });
+      router.notifyExternalChange('bootstrap');
+      sendJson(res, 200, status);
       return;
     }
 
@@ -500,7 +550,12 @@ export class AutopilotBridge {
       const snoozeAction: SnoozeAction | undefined =
         body.snoozeAction === 'wake_worker' ? 'wake_worker' : body.snoozeAction === 'notify' ? 'notify' : undefined;
 
-      let task = await router.createTask({
+      const scheduleService = rawSchedule?.timing
+        ? this.options.getScheduleService?.() ?? getOptionalService(this.options.ctx, 'schedule')
+        : undefined;
+      if (rawSchedule?.timing && !scheduleService) throw new HttpError(501, 'schedule-service-unavailable');
+
+      const task = await router.createScheduledTask({
         title,
         prompt,
         description,
@@ -509,33 +564,13 @@ export class AutopilotBridge {
         nextNudgeAt: typeof body.nextNudgeAt === 'string' ? body.nextNudgeAt : undefined,
         snoozeAction,
         schedule: scheduleBinding,
+        scheduleTiming: rawSchedule?.timing,
+        scheduleService,
         priority: typeof body.priority === 'number' && Number.isFinite(body.priority) ? body.priority : undefined,
         model,
         skills: Array.isArray(body.skills) ? body.skills.map(String).filter(Boolean) : undefined,
         startMode,
       });
-
-      // When native dsh-schedule timing is supplied, create & bind the native schedule to this task's session.
-      if (rawSchedule?.timing && scheduleBinding) {
-        const svc = this.options.getScheduleService?.() ?? getOptionalService(this.options.ctx, 'schedule');
-        if (svc) {
-          const createdSched = (await svc.remoteCreate({
-            title,
-            prompt,
-            timing: rawSchedule.timing,
-            target: { kind: 'session', sessionId: task.sessionId },
-          })) as { id?: string; scheduledAt?: string };
-          if (createdSched?.id) {
-            task = await router.updateTaskFields(task.id, {
-              schedule: {
-                ...scheduleBinding,
-                scheduleId: createdSched.id,
-                ...(createdSched.scheduledAt ? { nextRunAt: createdSched.scheduledAt } : {}),
-              },
-            });
-          }
-        }
-      }
 
       sendJson(res, 201, { task });
       return;
@@ -574,6 +609,12 @@ export class AutopilotBridge {
     }
 
     if (method === 'DELETE' && !action) {
+      const scheduleId = router.getTaskView(taskId)?.schedule?.scheduleId;
+      if (scheduleId) {
+        const svc = this.options.getScheduleService?.() ?? getOptionalService(this.options.ctx, 'schedule');
+        if (!svc) throw new HttpError(501, 'schedule-service-unavailable');
+        checkScheduleResult(await svc.remoteEdit({ id: scheduleId, action: 'delete' }), true);
+      }
       if (!router.deleteTask(taskId)) throw new HttpError(404, `Task not found: ${taskId}`);
       sendJson(res, 200, { deleted: true, id: taskId });
       return;
@@ -581,7 +622,15 @@ export class AutopilotBridge {
 
     if (method === 'POST' && action === 'complete') {
       const body = await readJsonBody(req);
-      sendJson(res, 200, { task: router.completeTask(taskId, { forceArchive: body.forceArchive === true }) });
+      const scheduleId = router.getTaskView(taskId)?.schedule?.scheduleId;
+      let recurringActive: boolean | undefined;
+      if (scheduleId && body.forceArchive !== true) {
+        const svc = this.options.getScheduleService?.() ?? getOptionalService(this.options.ctx, 'schedule');
+        if (!svc) throw new HttpError(501, 'schedule-service-unavailable');
+        const entry = (await svc.catalog()).find((item) => item.id === scheduleId);
+        recurringActive = entry?.status === 'active' && !isOneShotSchedule(entry);
+      }
+      sendJson(res, 200, { task: router.completeTask(taskId, { forceArchive: body.forceArchive === true, recurringActive }) });
       return;
     }
     if (method === 'POST' && action === 'reopen') {
@@ -661,8 +710,9 @@ export class AutopilotBridge {
     }
 
     if (method === 'GET' && subPath === '/memory/files') {
+      const includeGit = url.searchParams.get('includeGit') !== '0' && url.searchParams.get('includeGit') !== 'false';
       const [gitHistory, audit] = await Promise.all([
-        memory.listGitHistoryAsync(20),
+        includeGit ? memory.listGitHistoryAsync(20) : Promise.resolve([]),
         memory.auditLongTermAsync(),
       ]);
       sendJson(res, 200, {
@@ -673,6 +723,12 @@ export class AutopilotBridge {
         audit,
         workspaceProfiles: router.listWorkspaceProfileStatuses(),
       });
+      return;
+    }
+
+    if (method === 'GET' && subPath === '/memory/git/history') {
+      const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || '20') || 20));
+      sendJson(res, 200, { gitHistory: await memory.listGitHistoryAsync(limit) });
       return;
     }
 
@@ -723,19 +779,63 @@ export class AutopilotBridge {
       const relPath = asNonEmpty(body.path, 'path');
       const content = typeof body.content === 'string' ? body.content : '';
       const message = typeof body.message === 'string' ? body.message : undefined;
+      if (req.headers['if-none-match'] === '*' && memory.readMarkdownFile(relPath)) {
+        throw new HttpError(412, `Memory file already exists: ${relPath}`);
+      }
       const saved = memory.writeMarkdownFile(relPath, content, message);
       router.notifyExternalChange('memory-file-saved');
       sendJson(res, 200, saved);
       return;
     }
 
+    if (method === 'DELETE' && subPath === '/memory/file') {
+      const result = memory.deleteMarkdownFile(asNonEmpty(url.searchParams.get('path'), 'path'));
+      router.notifyExternalChange('memory-file-deleted');
+      sendJson(res, 200, result);
+      return;
+    }
+    if (method === 'POST' && subPath === '/memory/file/rename') {
+      const body = await readJsonBody(req);
+      const result = memory.renameMarkdownFile(asNonEmpty(body.from, 'from'), asNonEmpty(body.to, 'to'));
+      router.notifyExternalChange('memory-file-renamed');
+      sendJson(res, 200, result);
+      return;
+    }
+    if (method === 'GET' && subPath === '/memory/git/diff') {
+      sendJson(res, 200, { diff: memory.getGitCommitDiff(asNonEmpty(url.searchParams.get('hash'), 'hash')) });
+      return;
+    }
+    if (method === 'POST' && subPath === '/memory/git/revert') {
+      const body = await readJsonBody(req);
+      const relPath = body.relPath === undefined ? undefined : asNonEmpty(body.relPath, 'relPath');
+      const result = memory.revertLongTermToCommit(asNonEmpty(body.hash, 'hash'), relPath);
+      router.notifyExternalChange('memory-git-reverted');
+      sendJson(res, 200, result);
+      return;
+    }
+    if (method === 'GET' && subPath === '/memory/context-preview') {
+      const role = url.searchParams.get('role');
+      if (role !== 'worker' && role !== 'master') throw new HttpError(400, 'invalid-role');
+      sendJson(res, 200, router.contextPreview(role, url.searchParams.get('cwd') ?? undefined));
+      return;
+    }
+    if (method === 'POST' && subPath === '/memory/consolidate') {
+      sendJson(res, 200, await router.consolidateMemories());
+      return;
+    }
+
     if (method === 'GET' && subPath === '/memory/search') {
-      const q = asNonEmpty(url.searchParams.get('q'), 'q');
-      const cwd = url.searchParams.get('cwd')?.trim() || undefined;
-      const limit = Number(url.searchParams.get('limit') || '10');
-      sendJson(res, 200, {
-        hits: memory.search(q, { cwd, limit: Number.isFinite(limit) && limit > 0 ? Math.min(30, limit) : 10 }),
-      });
+      const query = asNonEmpty(url.searchParams.get('q') ?? url.searchParams.get('query'), 'query');
+      const track = url.searchParams.get('track') ?? 'all';
+      if (track !== 'all' && track !== 'long_term' && track !== 'runtime') throw new HttpError(400, 'invalid-track');
+      const workspaceId = url.searchParams.get('workspaceId') ?? url.searchParams.get('cwd') ?? undefined;
+      const days = url.searchParams.get('updatedWithinDays');
+      const updatedWithinDays = days === null ? undefined : Number(days);
+      const limit = Number(url.searchParams.get('limit') ?? 10);
+      if (!Number.isInteger(limit) || limit < 1 || (updatedWithinDays !== undefined && !(Number.isFinite(updatedWithinDays) && updatedWithinDays > 0))) {
+        throw new HttpError(400, 'invalid-search-range');
+      }
+      sendJson(res, 200, memory.find({ query, track, workspaceId, updatedWithinDays, limit }));
       return;
     }
 
@@ -753,55 +853,7 @@ export class AutopilotBridge {
         modelOverride = await router.resolveModelSpec(body.model as string | ModelSelectionSpec);
       }
 
-      const agents = (this.options.ctx.agents.list?.() ?? []).filter(
-        (agent) => !isTriageSessionId(agent.id) && !isDistillSessionId(agent.id),
-      );
-      const sources: Array<{
-        sessionId: string;
-        title: string;
-        isMaster: boolean;
-        cwd?: string;
-        turns: ReturnType<typeof extractTurns>;
-      }> = [];
-      for (const agent of agents) {
-        const turns = extractTurns(agent.session.snapshotEvents());
-        if (!turns.length) continue;
-        const isMaster = agent.id === router.masterSessionId;
-        const task = isMaster ? undefined : this.options.store.getTaskBySession(agent.id);
-        sources.push({
-          sessionId: agent.id,
-          title: isMaster ? '总管对话' : task?.title ?? agent.id,
-          isMaster,
-          cwd: task?.cwd,
-          turns,
-        });
-      }
-
-      if (!sources.length) {
-        sendJson(res, 200, { sessionsChecked: 0, candidatesAdded: 0, mode: 'nothing-to-distill' });
-        return;
-      }
-
-      if (memory.hasExternalDistiller()) {
-        let candidatesAdded = 0;
-        for (const src of sources) {
-          const resDistill = await memory.distillTranscript(src.sessionId, src.title, src.turns, {
-            isMaster: src.isMaster,
-            cwd: src.cwd,
-          });
-          candidatesAdded += resDistill.candidatesAdded;
-        }
-        if (candidatesAdded > 0) router.notifyExternalChange('memory-candidate');
-        sendJson(res, 200, { sessionsChecked: sources.length, candidatesAdded, mode: 'external-distiller' });
-        return;
-      }
-
-      const launched = await router.runEphemeralDistill(sources, { model: modelOverride });
-      sendJson(res, 200, {
-        ...launched,
-        candidatesAdded: 0,
-        mode: 'ephemeral-session',
-      });
+      sendJson(res, 200, await router.distillPending(modelOverride));
       return;
     }
 
@@ -839,6 +891,12 @@ export class AutopilotBridge {
         });
         router.notifyExternalChange('memory-proposal-approved');
         sendJson(res, 200, result);
+        return;
+      }
+      if (method === 'POST' && parts[3] === 'restore') {
+        const card = memory.restoreArchivedProposal(candId);
+        router.notifyExternalChange('memory-proposal-restored');
+        sendJson(res, 200, { card });
         return;
       }
       if (method === 'POST' && parts[3] === 'reject') {
@@ -956,28 +1014,58 @@ export class AutopilotBridge {
     }
 
     const { ctx, router, store } = this.options;
-    const annotate = (raw: unknown, taskBySession?: ReadonlyMap<string, { id: string; title: string }>) => {
-      const entry = raw as { target?: { sessionId?: string } };
+    const annotate = (
+      raw: unknown,
+      taskBySession?: ReadonlyMap<string, { id: string; title: string; cwd?: string }>,
+      taskBySchedule?: ReadonlyMap<string, { id: string; title: string; cwd?: string }>,
+    ) => {
+      const entry = raw as { id?: string; target?: { kind?: string; sessionId?: string; create?: { cwd?: string } } };
       const targetSessionId = entry?.target?.sessionId;
-      const linkedTask = targetSessionId
-        ? taskBySession
-          ? taskBySession.get(targetSessionId)
-          : store.getTaskBySession(targetSessionId)
-        : undefined;
+      const linkedTask =
+        (entry?.id ? taskBySchedule?.get(entry.id) : undefined) ??
+        (targetSessionId
+          ? taskBySession
+            ? taskBySession.get(targetSessionId)
+            : store.getTaskBySession(targetSessionId)
+          : undefined);
+      const cwd =
+        linkedTask?.cwd ??
+        entry?.target?.create?.cwd ??
+        (targetSessionId === router.masterSessionId ? router.masterCwd : undefined);
       return {
         ...(entry && typeof entry === 'object' ? entry : {}),
         isMasterTarget: targetSessionId === router.masterSessionId,
+        ...(cwd ? { cwd } : {}),
         ...(linkedTask ? { linkedTaskId: linkedTask.id, linkedTaskTitle: linkedTask.title } : {}),
       };
     };
 
     if (method === 'GET' && subPath === '/schedules') {
       const rawItems = await svc.catalog();
+      const tasks = rawItems.length ? store.listTasks() : [];
       const taskBySession = rawItems.length
-        ? new Map(store.listTasks().map((task) => [task.sessionId, { id: task.id, title: task.title }]))
+        ? new Map(tasks.map((task) => [task.sessionId, { id: task.id, title: task.title, cwd: task.cwd }]))
         : undefined;
-      const items = rawItems.map((raw) => annotate(raw, taskBySession));
+      const taskBySchedule = rawItems.length
+        ? new Map(
+            tasks
+              .filter((task) => task.schedule?.scheduleId)
+              .map((task) => [task.schedule!.scheduleId!, { id: task.id, title: task.title, cwd: task.cwd }]),
+          )
+        : undefined;
+      const items = rawItems.map((raw) => annotate(raw, taskBySession, taskBySchedule));
       sendJson(res, 200, { available: true, items });
+      return;
+    }
+
+    if (method === 'DELETE' && subPath === '/schedules/inactive') {
+      if (!svc.deleteInactive) {
+        sendJson(res, 501, { error: 'schedule-delete-inactive-unsupported' });
+        return;
+      }
+      const result = await svc.deleteInactive();
+      router.notifyExternalChange('schedule-deleted');
+      sendJson(res, 200, { result });
       return;
     }
 
@@ -989,7 +1077,7 @@ export class AutopilotBridge {
         const isLive = Boolean(ctx.agents.get(router.masterSessionId));
         const persistence = getOptionalService(ctx, 'sessionPersistence');
         const isPersisted =
-          isLive || Boolean(await persistence?.stat?.(router.masterSessionId).catch(() => undefined));
+          isLive || Boolean(await persistence?.stat?.(router.masterSessionId));
         if (!isPersisted) {
           await router.ensureMaster();
         }
@@ -1017,12 +1105,20 @@ export class AutopilotBridge {
         body.patch && typeof body.patch === 'object' && !Array.isArray(body.patch)
           ? (body.patch as Record<string, unknown>)
           : Object.fromEntries(Object.entries(body).filter(([k]) => k !== 'expectedUpdatedAt'));
+      if ('target' in patch) {
+        const bound = store.listTasks().find(task => task.schedule?.scheduleId === id);
+        const target = patch.target as { kind?: string; sessionId?: string } | null;
+        if (bound && (target?.kind !== 'session' || target.sessionId !== bound.sessionId)) {
+          throw new HttpError(409, 'schedule-target-bound-to-task');
+        }
+      }
       const result = await svc.remoteEdit({
         id,
         action: 'update',
         patch,
         ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
       });
+      checkScheduleResult(result);
       router.notifyExternalChange('schedule-updated');
       sendJson(res, 200, { item: annotate(result) });
       return;
@@ -1039,6 +1135,7 @@ export class AutopilotBridge {
         action: 'delete',
         ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
       });
+      checkScheduleResult(result);
       router.notifyExternalChange('schedule-deleted');
       sendJson(res, 200, { result });
       return;
@@ -1050,8 +1147,29 @@ export class AutopilotBridge {
         return;
       }
       const result = await svc.run({ id });
+      checkScheduleResult(result);
       router.notifyExternalChange('schedule-run');
       sendJson(res, 200, { result });
+      return;
+    }
+
+    if (method === 'GET' && action === 'history') {
+      const historyFn = svc.remoteHistory ?? svc.history;
+      if (!historyFn) {
+        sendJson(res, 501, { error: 'schedule-history-unsupported' });
+        return;
+      }
+      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || '20') || 20));
+      const before = url.searchParams.get('before') ?? undefined;
+      const result = await historyFn.call(svc, { id, limit, ...(before ? { before } : {}) });
+      checkScheduleResult(result);
+      sendJson(res, 200, { history: result });
+      return;
+    }
+
+    if (method === 'POST' && action === 'adopt') {
+      const task = await router.adoptNativeSchedule(id, svc);
+      sendJson(res, 201, { task });
       return;
     }
 

@@ -179,8 +179,8 @@ Skill 内置核心纪律（吸收自 [`planning-with-files-zh`](https://github.c
 ### 5.3 开箱可用增强：默认勾选内置技能、4 角色模型与零 API Key 提炼
 
 Phase 4 实装后补齐了 4 项面向日常使用的闭环能力：
-1. **随包内置技能默认勾选与直注（[src/skills.ts](../src/skills.ts)）**：`DEFAULT_SETTINGS.enabledSkills` 默认为 `['autopilot-memory']`；`/api/autopilot/catalog` 自动将随包 `skills/autopilot-memory/SKILL.md` 合入技能清单首位，并在总管冻结前缀与 Worker 提示词中直接注入启用技能的正文（无需用户手工向 DSH 全局 skills 目录建软链即可开箱跑通，用户仍可在前端默认配置中显式取消勾选）。
-2. **4 角色模型自由配置**：前端看板默认配置抽屉与记忆中心顶栏均支持直接选择并保存 **总管（`masterModel`）、子任务（`workerDefaultModel`）、巡检分诊（`triageModel`）、记忆（`memoryModel`）** 四个模型，其中 `memoryModel` 同时驱动工作区 `profile.md` 生成与旁路记忆提炼。
+1. **随包内置技能默认勾选与直注（[src/skills.ts](../src/skills.ts)）**：独立开关 `memorySkillEnabled` 默认开启；`/api/autopilot/catalog` 自动将随包 `skills/autopilot-memory/SKILL.md` 合入技能清单首位，并在总管冻结前缀与 Worker 提示词中直接注入启用技能的正文（无需用户手工向 DSH 全局 skills 目录建软链即可开箱跑通，用户仍可在「设置 → 自动挡」关闭提示词注入）。
+2. **4 角色模型自由配置**：「设置 → 自动挡」支持直接选择并保存 **总管（`masterModel`）、子任务（`workerDefaultModel`）、巡检分诊（`triageModel`）、记忆（`memoryModel`）** 四个模型，其中 `memoryModel` 同时驱动工作区 `profile.md` 生成与旁路记忆提炼。
 3. **DSH 原生零 API Key 提炼（`autopilot-distill-*`）**：当未配置外部 OpenAI 兼容 `memoryDistiller` HTTP 端点时，点击记忆中心「立即提炼」（`POST /api/autopilot/memory/distill`）会自动启动绑定 `settings.memoryModel` 的一次性隔离会话，仅授予 `autopilot_memory_find` 与 `autopilot_memory_propose` 两个工具，将近期会话摘要为 `inbox/pending/` 提案卡片后自动清理会话（在侧栏、原生待审卡片与二次蒸馏中完全隐藏）。
 4. **双轨审批与 Git 审计语义明确化**：记忆中心横幅明确区分 **系统 A（`runtime/` · Agent 按文件直写、0 审批）** 与 **系统 B（`long_term/` · 仅此处需用户审批）**；且 `long_term/` 下磁盘文件一旦落盘即经 `FileMemoCache` 立即生效，Git commit（及脏改动告警的「确认提交 / 丢弃回滚」）提供的是版本审计追溯与一键撤回保护。
 

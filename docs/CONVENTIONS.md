@@ -108,11 +108,13 @@ src/
 ## 6. 前端与双端构建约定
 
 - **极简工具链**：后端零运行时依赖；宿主端通过 [scripts/build-host.mjs](../scripts/build-host.mjs) 输出纯 ESM 产物 `lib/index.js`（避免包安装至 `node_modules` 时触发 Node `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`），浏览器端通过 [scripts/build-client.mjs](../scripts/build-client.mjs) 输出 `lib/client.js`（`window.__ModuleLoader__.load` 格式，`react` / `react-dom` external 复用 DSH 壳）。
-- **侧栏双入口 + 隐身总管与内部会话**：侧栏 `sidebar.panellist` 最前为 **「总管助理」**（`order: -101`）与 **「看板」**（`order: -100`）；总管与 `autopilot-triage-*` / `autopilot-distill-*` 内部会话行均在侧栏自动隐藏。
-- **顶栏 KV 遥测徽标 + 4 模型自由配置**：工作台顶栏展示实时前缀冻结率/KV 命中率徽标；看板默认配置抽屉与记忆中心顶栏支持直接切换 **总管 / 子任务 / 巡检分诊 / 记忆模型** 及默认勾选的 `autopilot-memory` 技能。
-- **新建任务融合自动化 + Hermes 5 列看板**：5 列空列自动折叠 + `BoardSwitcher` + 搜索 + `Nudge` + Side Drawer 详情抽屉；全站单色细线 SVG 图标（[Icons.tsx](../src/client/components/Icons.tsx)），全部样式复用 DSH `--dsw-alias-*` 主题变量。
-- **记忆中心（对齐 Magpie）**：清晰区分 **系统 A（0 审批运行态）** 与 **系统 B（需审批长期沉淀 + Git 审计/回滚）**，提供工作区 `profile.md` 一键生成/刷新按钮、`long_term/` 脏改动告警横幅、`.md` 文件索引树与在线编辑器、以及 `inbox/pending/` 提案审批流。
-- **操作可撤销**：破坏性或高频状态操作（完成、推迟、删除、丢弃候选）必须提供 5 秒 Undo Toast。
+- **DSH 原生视觉与零原生控件**：统一复用 [DshPrimitives.tsx](../src/client/components/DshPrimitives.tsx)（`DshSelect`、`DshSwitch`、`DshFilterPills`、`DshSplitButton`、`DshFormCard`/`DshFormRow`）与 `--dsw-*` CSS 变量，禁止退回浏览器原生 `<select>`、`<fieldset>` 或原始复选框；所有单色细线 SVG 图标集中在 [Icons.tsx](../src/client/components/Icons.tsx)。
+- **侧栏双入口 + 原生自动化融合**：侧栏 `sidebar.panellist` 最前为 **「总管助理」**（`order: -101`）与 **「看板（自动化任务）」**（`order: -100`），通过 CSS `:has()` 隐藏 DSH 侧栏重复的原生「自动化任务」入口，并在工作台提供 `任务看板 / 自动化任务 / 记忆中心` 三视图。
+- **冷启动与高频渲染性能铁律**：
+  - 客户端冷启动严格只发一次 `/api/autopilot/snapshot`，`/catalog`、`/bootstrap`、`/schedules`、`/memory/files` 与 `/memory/git/history` 全部按需懒加载；
+  - 后端 `/snapshot` 必须走 O(1) `getMasterTelemetrySummary()`，严禁复制 `master.session.snapshotEvents()`；`agent/status` 仅对托管会话广播 SSE；
+  - 高频流式界面必须使用原始值 selector、`React.memo` 边界（如 `MemoryFileTree` 与独立状态 `MemoryEditorPane`）、`requestAnimationFrame` 合并 DOM 操作，并避免在大面积浮层使用 `backdrop-filter`。
+- **操作安全与可撤销**：破坏性或高频状态操作（完成、推迟、删除、丢弃候选）提供 5 秒 Undo Toast 或显式二次确认；Git 提交失败时自动回滚已写文件防止重复追加；已绑定看板的自动化任务锁定目标会话避免脱钩。
 
 ---
 

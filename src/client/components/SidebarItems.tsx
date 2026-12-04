@@ -3,9 +3,10 @@ import { useAutopilotStore } from '../store.ts';
 import type { DshGlobalSlotProps } from '../types.ts';
 import { CompassIcon, KanbanIcon } from './Icons.tsx';
 import {
-  collectNativePendingSessions,
   countNeedsYouTotal,
   hideMasterSidebarRow,
+  parseNativePendingKey,
+  selectNativePendingKey,
   type SidebarElementLike,
 } from './helpers.ts';
 
@@ -23,19 +24,16 @@ export function MasterPanelIcon({ size = 16 }: { size?: number }) {
 
 export function AutopilotPanelIcon({
   size = 16,
-  useSessions,
   useSessionStatus,
 }: { size?: number } & DshGlobalSlotProps) {
-  const snapshot = useAutopilotStore((s) => s.snapshot);
-  const sessionList = useSessions ? useSessions((s) => s) : undefined;
-  const statusMap = useSessionStatus ? useSessionStatus((m) => m) : undefined;
+  const tasks = useAutopilotStore((s) => s.snapshot?.tasks);
+  const pendingKey = useSessionStatus ? useSessionStatus(selectNativePendingKey) : '';
 
-  const tasks = snapshot?.tasks ?? [];
-  const nativePending = useMemo(
-    () => collectNativePendingSessions(statusMap, sessionList, tasks),
-    [statusMap, sessionList, tasks],
-  );
-  const count = countNeedsYouTotal(tasks, nativePending);
+  const count = useMemo(() => {
+    const list = tasks ?? [];
+    const nativePending = parseNativePendingKey(pendingKey, list);
+    return countNeedsYouTotal(list, nativePending);
+  }, [pendingKey, tasks]);
 
   return (
     <span className="ap-icon-wrap" style={{ width: size, height: size }}>
@@ -56,35 +54,47 @@ function MasterRowHider({ masterCwd }: { masterCwd?: string }) {
 }
 
 export function SessionRowDot({ sessionId }: { sessionId: string }) {
-  const masterSessionId = useAutopilotStore((s) => s.snapshot?.masterSessionId) || 'autopilot-master';
-  const masterCwd = useAutopilotStore((s) => s.snapshot?.masterCwd);
-  const task = useAutopilotStore((s) => s.tasksBySession.get(sessionId));
+  // Primitive selector returns a stable string so unchanged sidebar rows skip React re-renders.
+  const rowKey = useAutopilotStore((s) => {
+    const masterId = s.snapshot?.masterSessionId || 'autopilot-master';
+    if (
+      sessionId === masterId ||
+      sessionId.startsWith('autopilot-triage-') ||
+      sessionId.startsWith('autopilot-distill-')
+    ) {
+      return `hidden|${s.snapshot?.masterCwd || ''}`;
+    }
+    const task = s.tasksBySession.get(sessionId);
+    if (!task || task.column === 'done' || task.column === 'running') return '';
+    if (task.lastError) return `error|${task.lastError}`;
+    return `${task.column}|`;
+  });
 
-  // Keep Master and ephemeral triage/distill sessions out of the user's sidebar list.
-  if (
-    sessionId === masterSessionId ||
-    sessionId.startsWith('autopilot-triage-') ||
-    sessionId.startsWith('autopilot-distill-')
-  ) {
-    return <MasterRowHider masterCwd={masterCwd} />;
+  if (!rowKey) return null;
+  if (rowKey.startsWith('hidden|')) {
+    return <MasterRowHider masterCwd={rowKey.slice('hidden|'.length) || undefined} />;
   }
 
-  if (!task || task.column === 'done' || task.column === 'running') return null;
+  const sepIdx = rowKey.indexOf('|');
+  const kind = sepIdx >= 0 ? rowKey.slice(0, sepIdx) : rowKey;
+  const detail = sepIdx >= 0 ? rowKey.slice(sepIdx + 1) : '';
 
-  const dotClass = task.lastError
-    ? 'ap-dot-error'
-    : task.column === 'needs_you'
-      ? 'ap-dot-needs'
-      : task.column === 'triage'
-        ? 'ap-dot-triage'
-        : 'ap-dot-later';
-  const title = task.lastError
-    ? `出错：${task.lastError}`
-    : task.column === 'needs_you'
-      ? '等待你的决策或查看'
-      : task.column === 'triage'
-        ? '分诊 / 待完善'
-        : '已排期 / 挂起';
+  const dotClass =
+    kind === 'error'
+      ? 'ap-dot-error'
+      : kind === 'needs_you'
+        ? 'ap-dot-needs'
+        : kind === 'triage'
+          ? 'ap-dot-triage'
+          : 'ap-dot-later';
+  const title =
+    kind === 'error'
+      ? `出错：${detail}`
+      : kind === 'needs_you'
+        ? '等待你的决策或查看'
+        : kind === 'triage'
+          ? '分诊 / 待完善'
+          : '已排期 / 挂起';
 
   return (
     <span

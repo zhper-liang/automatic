@@ -1,3 +1,4 @@
+import type { NativeSchedule } from './schedule.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 /** Core domain types and minimal DSH (Cordis) runtime contracts. */
@@ -21,6 +22,7 @@ export interface TaskScheduleBinding {
   nextRunAt?: string;
   /** True when the recurring schedule is paused. */
   paused?: boolean;
+  executionActive?: boolean;
 }
 
 export interface ModelSelectionSpec {
@@ -75,6 +77,7 @@ export interface AutopilotSettings {
   /** When true (default), Orchestrator selects the best matching workspace from registered workspaces. */
   autoSelectWorkspace?: boolean;
   enabledSkills?: string[];
+  memorySkillEnabled?: boolean;
   wakeMasterOnWorkerDone: boolean;
 }
 
@@ -281,7 +284,7 @@ export type RuntimeWriteMode = 'overwrite' | 'append' | 'replace_section';
 export interface MemoryFindHit {
   relPath: string;
   absPath?: string;
-  track: 'long_term' | 'runtime' | 'formal';
+  track: 'long_term' | 'runtime';
   scope: 'global' | 'workspace' | 'orchestrator';
   workspaceId?: string;
   title: string;
@@ -308,6 +311,7 @@ export type MemoryProposalAction = 'append' | 'replace_section' | 'new_file';
 
 export interface MemoryProposalCard {
   candidateId: string;
+  suggestedProject?: string;
   sourceSession: string;
   suggestedTarget: string;
   suggestedSection?: string;
@@ -354,11 +358,61 @@ export interface WorkspaceProfileStatus {
   wsKey: string;
   profileRelPath: string;
   hasProfile: boolean;
+  hasTemplate?: boolean;
   updatedAt?: string;
+}
+
+export interface WorkspaceBootstrapStatus {
+  cwd: string;
+  title?: string;
+  wsKey: string;
+  profileRelPath: string;
+  boardReady: boolean;
+  scratchpadReady: boolean;
+  rulesReady: boolean;
+  rulesFilled: boolean;
+  profileFileReady: boolean;
+  profileReady: boolean;
+  pendingProfileProposal?: boolean;
+}
+
+export interface BootstrapStatus {
+  masterReady: boolean;
+  workspaces: WorkspaceBootstrapStatus[];
+}
+
+export interface ScheduleDeliveryRecord {
+  readonly messageId?: string;
+  readonly id?: string;
+  readonly scheduledAt?: string;
+  readonly deliveredAt?: string;
+  readonly finishedAt?: string;
+  readonly status?: string;
+  readonly targetSessionId?: string;
+  readonly trigger?: string;
+  readonly error?: string;
+  readonly summary?: string;
+  readonly prompt?: string;
+  readonly [key: string]: unknown;
+}
+
+export interface ScheduleDeliveryHistoryResult {
+  readonly id?: string;
+  readonly records?: readonly ScheduleDeliveryRecord[];
+  readonly items?: readonly ScheduleDeliveryRecord[];
+  readonly nextBefore?: string;
+  readonly earlierRecordsUnavailable?: boolean;
+  readonly earlierRecordsPruned?: boolean;
+  readonly retention?: { readonly days?: number; readonly maxRecords?: number; readonly records?: number };
+  readonly [key: string]: unknown;
 }
 
 export interface MemoryTidyResult {
   deduplicatedCandidates: number;
+  exactDuplicates: number;
+  similarDuplicates: number;
+  alreadyInTarget: number;
+  runtimeWarnings: string[];
   scannedFiles: number;
 }
 
@@ -522,6 +576,7 @@ export interface DshAgent {
     };
     tools: {
       register(tool: DshToolSpec): Disposer;
+      restrict(filter: { allow: readonly string[] }): Disposer;
     };
   };
   /** Optional direct delivery method exposed on legacy/mock runtimes. */
@@ -539,12 +594,15 @@ export interface DshWebServer {
 }
 
 export interface DshScheduleService {
-  catalog(): Promise<unknown[]>;
-  remoteCreate(request: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+  catalog(): Promise<NativeSchedule[]>;
+  remoteCreate(request: Record<string, unknown>, signal?: AbortSignal): Promise<NativeSchedule>;
   create?(request: Record<string, unknown>, actorSessionId?: string, signal?: AbortSignal): Promise<unknown>;
   remoteEdit(request: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   edit?(request: Record<string, unknown>, actorSessionId?: string, signal?: AbortSignal): Promise<unknown>;
   run?(request: { id: string }, signal?: AbortSignal): Promise<unknown>;
+  remoteHistory?(request: { id: string; limit: number; before?: string }, signal?: AbortSignal): Promise<ScheduleDeliveryHistoryResult | { code: string }>;
+  history?(request: { id: string; limit: number; before?: string }, signal?: AbortSignal): Promise<ScheduleDeliveryHistoryResult | { code: string }>;
+  deleteInactive?(signal?: AbortSignal): Promise<unknown>;
 }
 
 export interface DshContext {
@@ -581,6 +639,16 @@ export interface DshContext {
   readonly webServer?: DshWebServer;
   readonly schedule?: DshScheduleService;
   readonly skills?: {
+    register?(skill: {
+      name: string;
+      description: string;
+      whenToUse: string;
+      path: string;
+      content: string;
+      source: 'bundled';
+      resourceBase: { kind: 'directory'; path: string };
+      invocation: { modelInvocable: boolean; userInvocable: boolean };
+    }): Disposer;
     list(options?: { cwd?: string }): Promise<Array<{ name: string; description: string; source?: string }>>;
   };
   get?: (name: string) => unknown;

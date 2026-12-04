@@ -50,7 +50,7 @@ flowchart LR
 > **重要分支约定**：公开仓库的 `origin/main` 对应清理过早期历史的公开分支 **`codex/public-main`**。本地 `main` 保留了完整开发历史，**严禁直接 `git push origin main` 强推或直接 merge 到 `origin/main`**，请按以下第 4 步用 `cherry-pick` 同步公开提交。
 
 ### 第 1 步：本地修改并跑通全量门禁
-修改 `src/`、`skills/` 或 `scripts/` 后，执行统一门禁命令（会自动跑 `tsc --noEmit`、重新打包 `lib/index.js` 与 `lib/client.js`、并跑完 22 组单测）：
+修改 `src/`、`skills/` 或 `scripts/` 后，执行统一门禁命令（会自动跑 `tsc --noEmit`、重新打包 `lib/index.js` 与 `lib/client.js`、并跑完 33 组单测）：
 
 ```sh
 npm run check

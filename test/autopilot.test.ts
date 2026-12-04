@@ -1,12 +1,26 @@
+import {
+  buildScheduleTimingPayload,
+  defaultScheduleFormDraft,
+  scheduleToFormDraft,
+  zonedReminderIso,
+  formatScheduleRule,
+  formatRelativeScheduleTime,
+  isOneShotSchedule,
+  type NativeSchedule,
+  type ScheduleTarget,
+} from '../src/schedule.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  AutopilotStore,
   createAutopilot,
+  MemoryManager,
+  projectKeyForCwd,
   inject,
   isQuietTime,
   MEMORY_SOFT_PRIOR_DISCLAIMER,
@@ -89,6 +103,10 @@ function createFakeDshContext(options?: {
           },
         },
         tools: {
+          restrict: ({ allow }) => {
+            assert.deepEqual(allow, [], 'distiller must hide all inherited global tools');
+            return () => {};
+          },
           register: (spec) => {
             tools.set(spec.name, spec);
             return () => {
@@ -356,7 +374,7 @@ test('task routing, worker idle fallback (without unnecessary master wakeup), an
     assert.equal(tail.turns.length, 2);
     assert.doesNotMatch(tail.turns[1]!.text, /INTERNAL_THOUGHT_SHOULD_NOT_LEAK/);
 
-    // Distilled memories land ONLY in candidates.json (never directly in formal memory).
+    // Distilled memories land ONLY in inbox/pending (never directly in formal memory).
     assert.equal(distilledInputs.length, 1);
     const candidates = app.memory.listCandidates();
     assert.equal(candidates.length, 2);
@@ -385,7 +403,7 @@ test('task routing, worker idle fallback (without unnecessary master wakeup), an
     assert.doesNotMatch(workerMemBlock, /MASTER_ONLY_ROUTING_RULE/);
     assert.match(workerMemBlock, new RegExp(MEMORY_SOFT_PRIOR_DISCLAIMER.slice(0, 12)));
 
-    // Verify demoting a formal memory back into candidates.json works seamlessly.
+    // Verify demoting a formal memory back into inbox/pending works seamlessly.
     const demoted = app.memory.demoteToCandidate({
       layer: 'project',
       projectCwd: '/tmp/proj-a',
@@ -651,16 +669,16 @@ test('EventInbox deduplicates pending external events and batches sequential del
 
 test('HTTP + SSE bridge enforces trust fence, CRUD/memory/schedule routes, and live SSE broadcasts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-autopilot-http-'));
-  const schedules: Array<Record<string, unknown>> = [];
+  const schedules: NativeSchedule[] = [];
   let rejectAuth = false;
 
   const scheduleService: DshScheduleService = {
     catalog: async () => schedules,
     remoteCreate: async (req) => {
-      const entry = {
-        id: `sched-${schedules.length + 1}`,
-        status: 'active',
-        ...req,
+      const entry: NativeSchedule = {
+        id: `sched-${schedules.length + 1}`, status: 'active', kind: 'every', everySeconds: 3600,
+        title: String(req.title), prompt: String(req.prompt), target: req.target as ScheduleTarget,
+        scheduledAt: '2026-12-04T09:00:00+08:00',
       };
       schedules.push(entry);
       return entry;
@@ -678,7 +696,7 @@ test('HTTP + SSE bridge enforces trust fence, CRUD/memory/schedule routes, and l
     run: async ({ id }) => ({ ran: id }),
   };
 
-  const { ctx, services } = createFakeDshContext({
+  const { ctx, services, emit } = createFakeDshContext({
     scheduleService,
     connectionAdmit: () => (rejectAuth ? { rejection: 401 } : undefined),
   });
@@ -726,6 +744,11 @@ test('HTTP + SSE bridge enforces trust fence, CRUD/memory/schedule routes, and l
     const firstChunk = await reader.read();
     sseBuffer += decoder.decode(firstChunk.value);
     assert.match(sseBuffer, /event: ready/);
+
+    emit('schedule/changed');
+    const scheduleEvent = decoder.decode((await reader.read()).value);
+    assert.match(scheduleEvent, /event: change/);
+    assert.match(scheduleEvent, /"reason":"schedule-changed"/);
 
     // 4) Settings + Catalog + Tasks lifecycle over HTTP
     const catRes = await fetch(`${baseUrl}/catalog`);
@@ -940,18 +963,37 @@ test('Phase 1 KV-Safe Master context: freezes systemPrompt between compactions, 
 
 test('triage column and task-bound recurring schedule lifecycle over HTTP', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-autopilot-triage-'));
-  const schedules: Array<Record<string, unknown>> = [];
+  const schedules: NativeSchedule[] = [];
+  let createError = '';
+  let nativeCreateCalls = 0;
+  let deleteConflict = false;
   const scheduleService: DshScheduleService = {
     catalog: async () => schedules,
     remoteCreate: async (req) => {
-      const entry = { id: `sched-bind-${schedules.length + 1}`, scheduledAt: '2026-12-04T09:00:00+08:00', ...req };
+      nativeCreateCalls += 1;
+      const target = req.target as ScheduleTarget;
+      assert.equal(target.kind, 'session');
+      assert.ok(agents.has(target.sessionId), 'host must see the session before remoteCreate');
+      if (createError) throw new Error(createError);
+      const entry: NativeSchedule = {
+        id: `sched-bind-${schedules.length + 1}`, scheduledAt: '2026-12-04T09:00:00+08:00',
+        status: 'active', kind: 'daily', time: '09:00:00', timeZone: 'Asia/Shanghai',
+        title: String(req.title), prompt: String(req.prompt), target,
+      };
       schedules.push(entry);
       return entry;
     },
-    remoteEdit: async () => ({ ok: true }),
+    remoteEdit: async (request) => {
+      if (deleteConflict) return { id: request.id, code: 'schedule_conflict' };
+      assert.equal(request.action, 'delete');
+      const index = schedules.findIndex((entry) => entry.id === request.id);
+      assert.notEqual(index, -1);
+      schedules.splice(index, 1);
+      return { deleted: true, id: request.id };
+    },
   };
 
-  const { ctx, agents } = createFakeDshContext({ scheduleService });
+  const { ctx, agents, services } = createFakeDshContext({ scheduleService });
   const app = createAutopilot(ctx, { stateDir: dir, now: () => new Date('2026-12-03T18:30:00+08:00') });
   const server = createServer((req, res) => {
     void app.bridge.handleHttp(req, res);
@@ -995,6 +1037,27 @@ test('triage column and task-bound recurring schedule lifecycle over HTTP', asyn
     assert.equal(recurTask.schedule?.nextRunAt, '2026-12-04T09:00:00+08:00');
     assert.equal(schedules.length, 1);
 
+    const bound = schedules[0]!;
+    const native = { ...bound, id: 'native-only', status: 'paused' as const };
+    schedules.push(native, { ...native, id: 'ended', status: 'ended' });
+    schedules[0] = {
+      ...bound, kind: 'every', everySeconds: 180, scheduledAt: '2027-01-01T00:00:00Z', executionActive: true,
+    };
+    const snapshot = await (await fetch(`${baseUrl}/snapshot`)).json();
+    assert.deepEqual(snapshot.nativeSchedules, [native]);
+    const live = snapshot.tasks.find((row: { id: string }) => row.id === recurTask.id);
+    assert.equal(live.column, 'running');
+    assert.deepEqual(live.schedule, {
+      mode: 'recurring', scheduleId: bound.id, summary: '每 3 分钟', nextRunAt: '2027-01-01T00:00:00Z',
+      paused: false, executionActive: true,
+    });
+    schedules[0] = { ...bound, status: 'paused' };
+    const paused = await (await fetch(`${baseUrl}/snapshot`)).json();
+    const pausedTask = paused.tasks.find((row: { id: string }) => row.id === recurTask.id);
+    assert.equal(pausedTask.schedule.paused, true);
+    assert.equal(pausedTask.schedule.nextRunAt, undefined);
+    schedules[0] = bound;
+
     // Simulate run completion -> needs_you, then normal complete returns recurring task to 'later'
     app.router.recordWorkerReport(recurTask.id, { status: 'done', summary: '今日训练正常' });
     assert.equal(app.router.getTaskView(recurTask.id)!.column, 'needs_you');
@@ -1020,6 +1083,38 @@ test('triage column and task-bound recurring schedule lifecycle over HTTP', asyn
     const tailBody = (await tailRes.json()) as { turns: Array<{ role: string; text: string }> };
     assert.equal(tailBody.turns.length, 1);
     assert.match(tailBody.turns[0]!.text, /初步方案/);
+
+    deleteConflict = true;
+    assert.equal((await fetch(`${baseUrl}/tasks/${recurTask.id}`, { method: 'DELETE' })).status, 409);
+    assert.ok(app.router.getTaskView(recurTask.id));
+    deleteConflict = false;
+    assert.equal((await fetch(`${baseUrl}/tasks/${recurTask.id}`, { method: 'DELETE' })).status, 200);
+    assert.deepEqual(schedules.map((entry) => entry.id), ['native-only', 'ended']);
+
+    const createScheduled = () => fetch(`${baseUrl}/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '失败回滚', startMode: 'running', schedule: { timing: { kind: 'every', every_seconds: 90 } } }),
+    });
+    createError = 'host refused schedule';
+    const failed = await createScheduled();
+    assert.equal(failed.status, 500);
+    assert.equal((await failed.json()).error, createError);
+    assert.deepEqual(app.store.listTasks().map((task) => task.id), [triageTask.id]);
+    assert.ok([...agents.values()].filter((agent) => agent.title === '失败回滚').every((agent) => agent.prompts.length === 0));
+    const callsBeforeSessionError = nativeCreateCalls;
+    const createSession = ctx.sessionController.create;
+    ctx.sessionController.create = async () => { throw new Error('session persistence failed'); };
+    const sessionFailure = await createScheduled();
+    assert.equal(sessionFailure.status, 500);
+    assert.equal((await sessionFailure.json()).error, 'session persistence failed');
+    assert.equal(nativeCreateCalls, callsBeforeSessionError);
+    assert.deepEqual(app.store.listTasks().map((task) => task.id), [triageTask.id]);
+    ctx.sessionController.create = createSession;
+    services.delete('schedule');
+    const unavailable = await createScheduled();
+    assert.equal(unavailable.status, 501);
+    assert.deepEqual(app.store.listTasks().map((task) => task.id), [triageTask.id]);
   } finally {
     app.dispose();
     server.close();
@@ -1175,6 +1270,15 @@ test('Phase 2 dual-track File-First memory: FileMemoCache external edits, long_t
     assert.equal(saved.committed, true);
     assert.ok(saved.commitHash);
 
+    const duplicateCreate = await fetch(`${baseUrl}/memory/file`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'If-None-Match': '*' },
+      body: JSON.stringify({ path: 'long_term/workspaces/dev_agent/rules.md', content: 'must not overwrite' }),
+    });
+    assert.equal(duplicateCreate.status, 412);
+    assert.match(await duplicateCreate.text(), /already exists/);
+    assert.match(readFileSync(join(dir, 'long_term/workspaces/dev_agent/rules.md'), 'utf8'), /使用 Node 24/);
+
     // 4) board.md YAML schema validation + monotonic event_id in sessions/*.jsonl
     assert.throws(
       () => app.memory.writeMarkdownFile('runtime/workspaces/dev_agent/board.md', '# missing yaml\n'),
@@ -1224,8 +1328,8 @@ test('Phase 2 dual-track File-First memory: FileMemoCache external edits, long_t
 
     // Search finds newly approved .md content
     const searchRes = await fetch(`${baseUrl}/memory/search?q=${encodeURIComponent('KV_CACHE_COLD_PATH_RULE')}`);
-    const searchBody = (await searchRes.json()) as { hits: Array<{ path: string; snippet: string }> };
-    assert.ok(searchBody.hits.some((h) => h.path === 'long_term/workspaces/dev_agent/knowledge/caching.md'));
+    const searchBody = (await searchRes.json()) as { hits: Array<{ relPath: string; track: string; snippet: string }> };
+    assert.ok(searchBody.hits.some((h) => h.relPath === 'long_term/workspaces/dev_agent/knowledge/caching.md' && h.track === 'long_term' && h.snippet.includes('KV_CACHE_COLD_PATH_RULE')));
 
     // Tidy deduplicates duplicate pending proposals
     app.memory.createProposal({ sourceSession: 's1', suggestedTarget: 'long_term/global/user_profile.md', content: 'DUP_RULE' });
@@ -1914,14 +2018,15 @@ test('Phase 3 Single Source of Truth: board.md mechanical header projection, wor
       data: { message: { role: 'assistant', content: [{ type: 'text', text: '普通子任务已完成交付。' }] } },
     });
     const boardWrites: string[] = [];
-    const origWriteMd = app.memory.dual.writeMarkdownFile.bind(app.memory.dual);
-    app.memory.dual.writeMarkdownFile = (relPath, content, commitMsg) => {
-      if (relPath.endsWith('/board.md')) boardWrites.push(content);
-      return origWriteMd(relPath, content, commitMsg);
+    const cache = app.memory.dual.cache;
+    const recordWrite = cache.markWritten.bind(cache);
+    cache.markWritten = (absPath, content) => {
+      if (absPath === join(dir, narrativeRel) && content !== undefined) boardWrites.push(readFileSync(absPath, 'utf8'));
+      recordWrite(absPath, content);
     };
     plainWorker.status = 'idle';
     emit('agent/status', { agent: plainWorker, status: 'idle' });
-    app.memory.dual.writeMarkdownFile = origWriteMd;
+    cache.markWritten = recordWrite;
     assert.equal(boardWrites.length, 1, 'unstructured worker idle must write board.md only once');
     assert.match(boardWrites[0]!, /status: needs_you/);
     app.router.completeTask(plainTask.id);
@@ -2195,9 +2300,15 @@ test('Phase 4 converged 4-tool surface & autopilot-memory skill: memory_find ind
     assert.match(workerPromptWithSkill, /内置技能：autopilot-memory/);
     assert.match(workerPromptWithSkill, /2-Action 落盘规则/);
 
-    // Explicit opt-out (`enabledSkills: []`) removes bundled skill injection for new tasks and Master live preview
+    // Older empty skill lists remain enabled until the dedicated switch is explicitly disabled.
     app.store.updateSettings({ enabledSkills: [] });
     assert.deepEqual(app.store.readSettings().enabledSkills, []);
+    assert.equal(app.store.readSettings().memorySkillEnabled, true);
+    assert.match(app.router.compileMasterContext().staticPrefix, /内置技能：autopilot-memory/);
+    app.router.syncMasterContext({ forceFull: true });
+    app.store.updateSettings({ memorySkillEnabled: false });
+    assert.match(app.router.syncMasterContext().text, /skill:autopilot-memory 已关闭/);
+    assert.doesNotMatch(workerA.sections.get('dsh-autopilot')!(), /autopilot-memory/);
     assert.doesNotMatch(app.router.compileMasterContext().staticPrefix, /内置技能：autopilot-memory/);
     const taskNoSkill = await app.router.createTask({
       title: '无技能任务',
@@ -2288,6 +2399,7 @@ test('Memory model selection: user-selectable memoryModel drives workspace profi
       for (let i = 0; i < 12; i++) {
         agent.events.push({ type: 'user/message', role: 'user', text: `${agent.id}-turn-${i}: ${'x'.repeat(800)}` });
       }
+      agent.events.push({ type: 'assistant/message', text: '完成本轮任务' });
     }
     const distillRes = await fetch(`${baseUrl}/memory/distill`, { method: 'POST', body: JSON.stringify({}) });
     assert.equal(distillRes.status, 200);
@@ -2435,6 +2547,806 @@ test('Startup perf guardrails: apply() skips eager Master hydration when persist
     const asyncAudit = await dual.auditLongTermDirtyStateAsync('2026-12-04T07:00:00.000Z');
     assert.deepEqual(asyncAudit, syncAudit);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v0.3 migration preserves Markdown, item identities and proposal sources across retry and restart', async () => {
+  const { existsSync, mkdirSync, cpSync } = await import('node:fs');
+  const { AutopilotStore, projectKeyForCwd, MemoryManager } = await import('../src/index.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-migration-'));
+  try {
+    const key = projectKeyForCwd('/tmp/custom');
+    const legacy = join(dir, 'memory');
+    const item = { id: 'abc', content: '项目规则', createdAt: '2026-01-01', updatedAt: '2026-01-02' };
+    const candidate = { id: 'abcd', content: '跨天保留', source: 'CLI', suggestedLayer: 'project', suggestedProject: '/tmp/custom', createdAt: '2026-01-01' };
+    for (const path of ['projects/' + key, 'notes', 'master']) mkdirSync(join(legacy, path), { recursive: true });
+    writeFileSync(join(legacy, 'candidates.json'), JSON.stringify({ candidates: [candidate, { ...candidate, id: 'duplicate' }] }));
+    writeFileSync(join(legacy, 'projects', key, 'items.json'), JSON.stringify({ items: [item] }));
+    writeFileSync(join(legacy, 'projects', key, 'meta.json'), JSON.stringify({ cwd: '/tmp/custom' }));
+    writeFileSync(join(legacy, 'master/index.md'), '# 人工维护的总管原则\n\n第一原则');
+    writeFileSync(join(legacy, 'notes/log.md'), '# 研究结论\n\n原文');
+    writeFileSync(join(legacy, 'profile.md'), '# 用户偏好\n\n优先使用中文');
+    cpSync(legacy, join(dir, 'backup'), { recursive: true });
+    const store = new AutopilotStore(dir);
+    const memory = new MemoryManager(store);
+    assert.equal(existsSync(legacy), false);
+    assert.deepEqual(memory.listFormal().projects.find(p => p.key === key), { key, cwd: '/tmp/custom', items: [item] });
+    assert.deepEqual(memory.listCandidates(), [candidate]);
+    assert.match(memory.buildContextMemoryBlock('master'), /人工维护的总管原则/);
+    assert.match(memory.buildContextMemoryBlock('worker'), /优先使用中文/);
+    assert.match(memory.readMarkdownFile('long_term/global/notes/log.md')!.content, /原文/);
+    const history = memory.listGitHistory();
+    assert.equal(history.filter(c => c.message.startsWith('memory(migrate)')).length, 1);
+    cpSync(join(dir, 'backup'), legacy, { recursive: true });
+    const restarted = new MemoryManager(store);
+    assert.equal(existsSync(legacy), false);
+    assert.deepEqual(restarted.listGitHistory(), history);
+    assert.deepEqual(restarted.listCandidates(), [candidate]);
+    assert.equal(restarted.updateFormal({ layer: 'project', projectCwd: '/tmp/custom', id: item.id, content: '新规则' })?.id, item.id);
+    const rules = restarted.readMarkdownFile(`long_term/workspaces/${key}/rules.md`)!.content;
+    assert.match(rules, /新规则/);
+    assert.doesNotMatch(rules, /项目规则/);
+    mkdirSync(legacy);
+    writeFileSync(join(legacy, 'candidates.json'), '{');
+    assert.throws(() => new MemoryManager(store));
+    assert.equal(existsSync(join(legacy, 'candidates.json')), true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('dual track editor, Git history and restore honor scope, protected files and exact historical trees', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const { AutopilotStore, MemoryManager } = await import('../src/index.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-memory-editor-'));
+  try {
+    const memory = new MemoryManager(new AutopilotStore(dir));
+    const original = 'long_term/global/example.md';
+    const renamed = 'long_term/global/sub/new.md';
+    const baseline = memory.writeMarkdownFile(original, '# 原始正文').commitHash!;
+    assert.match(memory.getGitCommitDiff(baseline), /\+# 原始正文/);
+    assert.equal(memory.renameMarkdownFile(original, renamed).relPath, renamed);
+    assert.equal(memory.readMarkdownFile(original), undefined);
+    const afterRename = memory.listGitHistory()[0].hash;
+    assert.equal(memory.revertLongTermToCommit(baseline, original).committed, true);
+    assert.match(memory.readMarkdownFile(original)!.content, /原始正文/);
+    assert.ok(memory.readMarkdownFile(renamed));
+    assert.equal(memory.revertLongTermToCommit(baseline).committed, true);
+    assert.equal(memory.readMarkdownFile(renamed), undefined);
+    assert.equal(memory.deleteMarkdownFile(original).relPath, original);
+    assert.equal(memory.revertLongTermToCommit(afterRename).committed, true);
+    assert.ok(memory.readMarkdownFile(renamed));
+    for (const file of ['long_term/global/persona.md', 'runtime/orchestrator/dispatch_state.md']) {
+      assert.throws(() => memory.deleteMarkdownFile(file), /Protected/);
+      assert.throws(() => memory.renameMarkdownFile(file, original), /Protected/);
+    }
+    symlinkSync(dir, join(dir, 'long_term/global/linked'));
+    assert.throws(() => memory.writeMarkdownFile('long_term/global/linked/nested.md', 'x'), /Symlink/);
+    assert.throws(() => memory.getGitCommitDiff('--all'), /Invalid/);
+    assert.throws(() => memory.revertLongTermToCommit('ffff'));
+    assert.throws(() => memory.renameMarkdownFile(renamed, 'long_term/../outside.md'), /Invalid/);
+    assert.throws(() => memory.deleteMarkdownFile(original));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Chinese search crosses both tracks and tidy reports scoped duplicates and orphan plans', async () => {
+  const { AutopilotStore, MemoryManager } = await import('../src/index.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-memory-find-'));
+  try {
+    const memory = new MemoryManager(new AutopilotStore(dir));
+    const target = 'long_term/workspaces/key/rules.md';
+    memory.writeMarkdownFile(target, '# 存储规范\n\n## 约定\n缓存压缩采用增量记录。');
+    memory.writeRuntimeMarkdown('runtime/workspaces/key/plans/missing.md', '## 设计\n读写缓存需要重试。');
+    const hits = memory.find({ query: '缓存压缩策略', workspaceId: 'key' }).hits!;
+    assert.deepEqual(hits.map(h => h.track), ['long_term', 'runtime']);
+    assert.equal(hits[0].matchedHeading, '约定');
+    assert.equal(hits[1].matchedHeading, '设计');
+    assert.ok(hits.every(h => h.workspaceId === 'key' && h.updatedAt));
+    assert.deepEqual(memory.find({ query: '缓存', workspaceId: 'other' }).hits, []);
+    const line = 'Deduplicate durable developer environment settings before generating proposals.';
+    for (const content of [line, line.toUpperCase(), line + '!', '缓存压缩采用增量记录。']) {
+      memory.createProposal({ sourceSession: 'worker', suggestedTarget: target, content });
+    }
+    memory.writeRuntimeMarkdown('runtime/orchestrator/dispatch_state.md', '超'.repeat(2401));
+    const report = memory.tidyMemories();
+    assert.equal(report.deduplicatedCandidates, 3);
+    assert.deepEqual([report.exactDuplicates, report.similarDuplicates, report.alreadyInTarget], [1, 1, 1]);
+    assert.ok(report.runtimeWarnings.some(w => w.includes('dispatch_state.md')));
+    assert.ok(report.runtimeWarnings.some(w => w.includes('plans/missing.md')));
+    assert.equal(memory.listProposals('pending').length, 1);
+    const archived = memory.listProposals('archived')[0];
+    const restored = memory.restoreArchivedProposal(archived.candidateId);
+    assert.equal(restored.status, 'pending');
+    assert.equal(memory.listProposals('archived').length, 2);
+    assert.equal(memory.listProposals('pending').length, 2);
+    assert.throws(() => memory.restoreArchivedProposal('../x'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Bundled DSH registration, bootstrap, frozen previews and reviewed consolidation through HTTP', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-bootstrap-'));
+  const { ctx, agents, disposeFiber } = createFakeDshContext();
+  const registered: string[] = [];
+  ctx.skills!.register = (skill) => {
+    assert.equal(skill.name, 'autopilot-memory');
+    assert.match(skill.content, /Pre-Compaction Flush/);
+    assert.equal(skill.source, 'bundled');
+    assert.equal(skill.resourceBase.kind, 'directory');
+    assert.ok(readFileSync(skill.path, 'utf8').includes(skill.content));
+    assert.deepEqual(skill.invocation, { modelInvocable: true, userInvocable: true });
+    registered.push(skill.name);
+    return () => { registered.splice(registered.indexOf(skill.name), 1); };
+  };
+  const injected: string[] = [];
+  ctx.inject = (deps, callback) => { injected.push(...deps); callback(ctx); };
+  const app = createAutopilot(ctx, { stateDir: dir, heartbeatMinutes: 60 });
+  const server = createServer((req, res) => void app.bridge.handleHttp(req, res));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/autopilot';
+  try {
+    assert.ok(injected.includes('skills'));
+    assert.deepEqual(registered, ['autopilot-memory']);
+    const before = await (await fetch(base + '/bootstrap')).json();
+    assert.equal(before.masterReady, false);
+    assert.equal(before.workspaces[0].boardReady, false);
+    const start = await (await fetch(base + '/bootstrap', { method: 'POST', body: JSON.stringify({ ensureMaster: true }) })).json();
+    assert.equal(start.masterReady, true);
+    assert.equal(start.workspaces[0].boardReady, true);
+    assert.equal(start.workspaces[0].profileReady, false);
+    const preview = async (role: string) => (await fetch(base + '/memory/context-preview?role=' + role + '&cwd=/tmp/proj-a')).json();
+    const master = agents.get(app.router.masterSessionId)!;
+    const worker = await app.router.createTask({ title: 'worker', prompt: 'test', cwd: '/tmp/proj-a', skills: ['git-review'] });
+    let masterView = await preview('master');
+    assert.equal(masterView.sections[0].content, master.sections.get('dsh-autopilot')!());
+    assert.match(masterView.sections[1].content, /运行态全局面板/);
+    const workerView = await preview('worker');
+    assert.equal(workerView.sections[0].content, agents.get(worker.sessionId)!.sections.get('dsh-autopilot')!());
+    assert.match(workerView.sections[0].content, /内置技能：autopilot-memory/);
+    assert.ok(workerView.estimatedTokens > 0);
+    assert.equal(app.router.syncMasterContext().mode, 'full', 'preview must not acknowledge the master dashboard');
+    app.store.updateSettings({ enabledSkills: [], memorySkillEnabled: false, memoryModel: { provider: 'p', model: 'mem' } });
+    masterView = await preview('master');
+    assert.match(masterView.sections[0].content, /内置技能：autopilot-memory/);
+    assert.match(masterView.sections[1].content, /skill:autopilot-memory 已关闭/);
+    assert.doesNotMatch((await preview('worker')).sections[0].content, /autopilot-memory/);
+    master.events.push({ type: 'session/compaction' });
+    assert.doesNotMatch((await preview('master')).sections[0].content, /autopilot-memory/);
+    app.memory.writeMarkdownFile('long_term/global/notes/reference.md', '## Resources\nold');
+    const launched = await (await fetch(base + '/memory/consolidate', { method: 'POST' })).json();
+    const agent = agents.get(launched.sessionId)!;
+    assert.equal(agent.selectedModel?.model, 'mem');
+    assert.deepEqual([...agent.tools.keys()].sort(), ['autopilot_memory_find', 'autopilot_memory_propose']);
+    assert.match(agent.prompts[0]!.text, /replace_section/);
+    assert.match(agent.prompts[0]!.text, /Resources/);
+    const args = { content: 'combined', suggestedTarget: 'long_term/global/notes/reference.md', suggestedSection: '## Resources' };
+    await assert.rejects(agent.tools.get('autopilot_memory_propose')!.execute(args, {}), /replace_section/);
+    await assert.rejects(agent.tools.get('autopilot_memory_propose')!.execute({
+      ...args, action: 'replace_section', suggestedSection: '### Resources',
+    }, {}), /heading not found/);
+    await agent.tools.get('autopilot_memory_propose')!.execute({ ...args, action: 'replace_section' }, {});
+    assert.equal(app.memory.listProposals('pending')[0]!.action, 'replace_section');
+    assert.equal(app.memory.readMarkdownFile(args.suggestedTarget)!.content.trim(), '## Resources\nold');
+  } finally {
+    disposeFiber();
+    server.closeAllConnections();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.deepEqual(registered, []);
+});
+
+test('Idle journals persist complete turns and retry failed deltas across restarts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-journal-'));
+  const first = createFakeDshContext();
+  const app = createAutopilot(first.ctx, { stateDir: dir, heartbeatMinutes: 60 });
+  try {
+    await app.router.ensureMaster();
+    const master = first.agents.get(app.router.masterSessionId)!;
+    master.events.push({ type: 'user/message', seq: 1, text: 'Please record this useful example.' });
+    first.emit('agent/status', { agent: master, status: 'idle' });
+    assert.equal((await app.router.distillPending()).sessionsChecked, 0, 'incomplete turn stays pending');
+    master.events.push({ type: 'assistant/message', seq: 2, text: 'Here is the complete result.' });
+    first.emit('agent/status', { agent: master, status: 'idle' });
+    first.emit('agent/status', { agent: master, status: 'idle' });
+    const readLog = () => readFileSync(join(dir, 'runtime/orchestrator/sessions/autopilot-master.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(readLog().map(turn => [turn.event_id, turn.turn_complete]), [[1, true], [2, true]]);
+    const task = await app.router.createTask({ title: 'Journal', cwd: '/tmp/proj-a', prompt: 'Worker first request.' });
+    const agent = first.agents.get(task.sessionId)!;
+    agent.events.push({ type: 'assistant/message', seq: 2, text: 'Worker done.' });
+    first.emit('agent/status', { agent, status: 'idle' });
+    const workerLog = join(dir, 'runtime/workspaces', projectKeyForCwd(task.cwd), 'sessions', task.sessionId + '.jsonl');
+    assert.match(readFileSync(workerLog, 'utf8'), /Worker done\./);
+    const launched = await app.router.distillPending();
+    assert.equal(launched.sessionsChecked, 2);
+    assert.equal((await app.router.distillPending()).sessionsChecked, 0);
+    for (const id of launched.sessionIds) {
+      const distiller = first.agents.get(id)!;
+      if (distiller.prompts[0]!.text.includes('Worker done.')) first.emit('agent/status', { agent: distiller, status: 'idle' });
+      else first.emit('agent/error', { agent: distiller, error: new Error('upstream unavailable') });
+    }
+    app.dispose();
+    const second = createFakeDshContext();
+    const reopened = createAutopilot(second.ctx, { stateDir: dir, heartbeatMinutes: 60 });
+    try {
+      assert.equal(second.agents.size, 0);
+      const retry = await reopened.router.distillPending();
+      assert.equal(retry.sessionsChecked, 1);
+      const retried = second.agents.get(retry.sessionId!)!;
+      assert.match(retried.prompts[0]!.text, /Here is the complete result/);
+      second.emit('agent/status', { agent: retried, status: 'idle' });
+      assert.equal((await reopened.router.distillPending()).sessionsChecked, 0);
+      const cursor = JSON.parse(readFileSync(join(dir, 'runtime/orchestrator/distill_cursors.json'), 'utf8'));
+      assert.deepEqual(cursor, { [task.sessionId]: 2, 'autopilot-master': 2 });
+    } finally { reopened.dispose(); }
+  } finally {
+    app.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Split journal batches retain out-of-order receipts across restart and upstream failures leave the cursor retryable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-partial-receipt-'));
+  const first = createFakeDshContext();
+  const app = createAutopilot(first.ctx, { stateDir: dir, heartbeatMinutes: 60 });
+  const source = { sessionId: 'autopilot-master', title: 'master' };
+  const now = new Date().toISOString();
+  try {
+    app.memory.dual.appendSessionTurnsDelta(source, [{ role: 'assistant', text: 'a'.repeat(14_500) + 'second chunk marker' }], now);
+    const batch = await app.router.distillPending();
+    assert.equal(batch.sessionIds.length, 2);
+    const [later, earlier] = [...batch.sessionIds].reverse().map(id => first.agents.get(id)!);
+    first.emit('agent/status', { agent: later, status: 'idle' });
+    first.emit('agent/error', { agent: earlier, error: new Error('stream interrupted') });
+    const reopenedHost = createFakeDshContext();
+    app.dispose();
+    const reopened = createAutopilot(reopenedHost.ctx, { stateDir: dir, heartbeatMinutes: 60 });
+    try {
+      const retry = await reopened.router.distillPending();
+      assert.equal(retry.sessionIds.length, 1);
+      const remaining = reopenedHost.agents.get(retry.sessionId!)!;
+      assert.doesNotMatch(remaining.prompts[0]!.text, /second chunk marker/);
+      reopenedHost.emit('agent/status', { agent: remaining, status: 'idle' });
+      assert.equal((await reopened.router.distillPending()).sessionsChecked, 0);
+    } finally { reopened.dispose(); }
+
+    let unavailable = true;
+    const external = createAutopilot(createFakeDshContext().ctx, {
+      stateDir: dir, heartbeatMinutes: 60,
+      memoryDistiller: { enabled: true, baseUrl: 'https://example.invalid', apiKey: 'test', model: 'test' },
+      fetchImpl: async () => unavailable ? new Response('temporarily offline', { status: 503 }) :
+        Response.json({ choices: [{ message: { content: JSON.stringify({ profileAdditions: ['Prefer concise reports.'] }) } }] }),
+    });
+    try {
+      external.memory.dual.appendSessionTurnsDelta(source, [{ role: 'assistant', text: 'This is a new completed conversation.' }], now);
+      await assert.rejects(external.router.distillPending(), /503: temporarily offline/);
+      unavailable = false;
+      assert.equal((await external.router.distillPending()).candidatesAdded, 1);
+      assert.equal((await external.router.distillPending()).sessionsChecked, 0);
+    } finally { external.dispose(); }
+  } finally {
+    app.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Review hardening: Cordis 4 persistence guard, git-less migration, exact line replacement, rollback cleanup, and reactive skill toggle', async () => {
+  // 1) Candidates-only migration when long_term/global/*.md pre-exist WITHOUT .git + prefix-colliding CRLF bullets
+  const migDir = mkdtempSync(join(tmpdir(), 'autopilot-mig-edge-'));
+  try {
+    mkdirSync(join(migDir, 'long_term', 'global'), { recursive: true });
+    writeFileSync(join(migDir, 'long_term', 'global', 'persona.md'), '# Persona\r\n', 'utf8');
+    writeFileSync(join(migDir, 'long_term', 'global', 'proactive_policy.md'), '# Policy\r\n', 'utf8');
+    writeFileSync(
+      join(migDir, 'long_term', 'global', 'user_profile.md'),
+      '# User Profile\r\n\r\n- 语言风格：中文，简洁\r\n- 语言风格：中文\r\n',
+      'utf8',
+    );
+    mkdirSync(join(migDir, 'memory', 'all-projects'), { recursive: true });
+    writeFileSync(
+      join(migDir, 'memory', 'all-projects', 'items.json'),
+      JSON.stringify({
+        items: [{ id: 'exact1', content: '语言风格：中文', createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z' }],
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(migDir, 'memory', 'candidates.json'),
+      JSON.stringify({
+        candidates: [{ id: 'cand1', content: '偏好简短摘要', source: 'legacy', suggestedLayer: 'all-projects', createdAt: '2026-12-01T00:00:00Z' }],
+      }),
+      'utf8',
+    );
+    const store1 = new AutopilotStore(migDir);
+    const mem1 = new MemoryManager(store1);
+    const migratedProfile = mem1.readMarkdownFile('long_term/global/user_profile.md')!.content;
+    assert.ok(migratedProfile.includes('- 语言风格：中文，简洁\n'), 'prefix-matching line must remain intact');
+    assert.ok(migratedProfile.includes('<!-- memory-item exact1 2026-12-01T00:00:00Z 2026-12-01T00:00:00Z -->\n- 语言风格：中文\n<!-- /memory-item -->'));
+    assert.equal(existsSync(join(migDir, 'memory')), false);
+    assert.equal(mem1.listProposals('pending').length, 1);
+
+    // 1b) Pure candidates-only migration with pre-existing global .md and NO .git
+    const candOnlyDir = mkdtempSync(join(tmpdir(), 'autopilot-mig-candonly-'));
+    try {
+      mkdirSync(join(candOnlyDir, 'long_term', 'global'), { recursive: true });
+      writeFileSync(join(candOnlyDir, 'long_term', 'global', 'persona.md'), '# Persona\n', 'utf8');
+      writeFileSync(join(candOnlyDir, 'long_term', 'global', 'user_profile.md'), '# Profile\n', 'utf8');
+      writeFileSync(join(candOnlyDir, 'long_term', 'global', 'proactive_policy.md'), '# Policy\n', 'utf8');
+      mkdirSync(join(candOnlyDir, 'memory'), { recursive: true });
+      writeFileSync(
+        join(candOnlyDir, 'memory', 'candidates.json'),
+        JSON.stringify({
+          candidates: [{ id: 'c-only', content: '仅候选迁移测试', source: 'legacy', suggestedLayer: 'all-projects', createdAt: '2026-12-01T00:00:00Z' }],
+        }),
+        'utf8',
+      );
+      const mem2 = new MemoryManager(new AutopilotStore(candOnlyDir));
+      assert.equal(existsSync(join(candOnlyDir, 'memory')), false);
+      assert.equal(existsSync(join(candOnlyDir, 'long_term', '.git')), true);
+      assert.equal(mem2.listProposals('pending')[0]?.candidateId, 'c-only');
+      assert.ok(mem2.listGitHistory().some((c) => c.message.includes('memory(migrate)')));
+    } finally {
+      rmSync(candOnlyDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(migDir, { recursive: true, force: true });
+  }
+
+  // 2) Cordis 4 throwing ctx.sessionPersistence getter, schedule rollback session cleanup + original error preservation, reactive skill toggle
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-hardening-'));
+  let failRemoteCreate = false;
+  let failUpdateAfterCreate = false;
+  let failRollbackDelete = false;
+  const deletedSessions: string[] = [];
+  const scheduleService: DshScheduleService = {
+    catalog: async () => [],
+    remoteCreate: async (req) => {
+      if (failRemoteCreate) throw new Error('schedule rejected by host');
+      return {
+        id: 'sched-rb-1',
+        kind: 'every',
+        everySeconds: 60,
+        title: String(req.title),
+        prompt: String(req.prompt),
+        status: 'active',
+        scheduledAt: '2026-12-05T09:00:00Z',
+        target: req.target as NativeSchedule['target'],
+      };
+    },
+    remoteEdit: async () => {
+      if (failRollbackDelete) throw new Error('cleanup delete also failed');
+      return { id: 'sched-rb-1', status: 'ended' };
+    },
+  };
+  const { ctx, agents, services, disposeFiber } = createFakeDshContext({ scheduleService });
+  services.set('sessionPersistence', {
+    stat: async (sid: string) => (sid === 'autopilot-master' ? { id: sid } : undefined),
+  });
+  Object.defineProperty(ctx, 'sessionPersistence', {
+    configurable: true,
+    get() {
+      throw new Error('Cordis 4: un-injected service property "sessionPersistence"');
+    },
+  });
+  ctx.sessionController.delete = async ({ sessionId }) => {
+    deletedSessions.push(sessionId);
+    agents.delete(sessionId);
+  };
+  const registeredSkills: string[] = [];
+  ctx.skills!.register = (skill) => {
+    registeredSkills.push(skill.name);
+    return () => {
+      const idx = registeredSkills.indexOf(skill.name);
+      if (idx >= 0) registeredSkills.splice(idx, 1);
+    };
+  };
+  ctx.inject = (_deps, cb) => {
+    cb(ctx);
+  };
+
+  const app = createAutopilot(ctx, { stateDir: dir, heartbeatMinutes: 60 });
+  const server = createServer((req, res) => void app.bridge.handleHttp(req, res));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/autopilot';
+  try {
+    // 2a) Cordis 4 throwing ctx.sessionPersistence must not fail bootstrap
+    const bootRes = await fetch(`${base}/bootstrap`);
+    assert.equal(bootRes.status, 200);
+    const boot = (await bootRes.json()) as { masterReady: boolean };
+    assert.equal(boot.masterReady, true);
+
+    // 2b) Reactive ctx.skills registration follows memorySkillEnabled in PATCH /settings
+    assert.deepEqual(registeredSkills, ['autopilot-memory']);
+    assert.equal(
+      (await fetch(`${base}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ memorySkillEnabled: false }),
+      })).status,
+      200,
+    );
+    assert.deepEqual(registeredSkills, []);
+    assert.equal(
+      (await fetch(`${base}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ memorySkillEnabled: true }),
+      })).status,
+      200,
+    );
+    assert.deepEqual(registeredSkills, ['autopilot-memory']);
+
+    // 2c) Rollback cleans up orphan session when remoteCreate fails
+    failRemoteCreate = true;
+    const res1 = await fetch(`${base}/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '孤儿会话清理测试',
+        startMode: 'later',
+        schedule: { mode: 'recurring', timing: { kind: 'every', every_seconds: 60 } },
+      }),
+    });
+    assert.equal(res1.status, 500);
+    assert.equal((await res1.json()).error, 'schedule rejected by host');
+    assert.equal(app.store.listTasks().length, 0);
+    assert.equal(deletedSessions.length, 1, 'orphan worker session must be cleaned up on rollback');
+
+    // 2d) Original error is preserved even if rollback schedule deletion throws
+    failRemoteCreate = false;
+    failRollbackDelete = true;
+    const origUpdate = app.router.updateTaskFields.bind(app.router);
+    app.router.updateTaskFields = async (...args) => {
+      if (failUpdateAfterCreate) throw new Error('original bind persistence error');
+      return origUpdate(...args);
+    };
+    failUpdateAfterCreate = true;
+    const res2 = await fetch(`${base}/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: '回滚错误保留测试',
+        startMode: 'later',
+        schedule: { mode: 'recurring', timing: { kind: 'every', every_seconds: 60 } },
+      }),
+    });
+    assert.equal(res2.status, 500);
+    assert.equal((await res2.json()).error, 'original bind persistence error');
+    assert.equal(app.store.listTasks().length, 0);
+    assert.equal(deletedSessions.length, 2);
+  } finally {
+    disposeFiber();
+    server.closeAllConnections();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  assert.deepEqual(registeredSkills, []);
+});
+
+test('missing Git defers migration and a failed approval can be retried once', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'autopilot-git-retry-'));
+  const legacy = join(dir, 'memory', 'candidates.json');
+  try {
+    mkdirSync(join(dir, 'memory'));
+    writeFileSync(legacy, '{"candidates":[]}');
+    const store = new AutopilotStore(dir);
+    const originalPath = process.env.PATH!;
+    try {
+      process.env.PATH = dir;
+      const memory = new MemoryManager(store);
+      assert.equal(memory.ensureWorkspaceScaffold([{ cwd: dir, openTasks: [] }]).committed, false);
+      assert.ok(existsSync(legacy));
+    } finally {
+      process.env.PATH = originalPath;
+    }
+    const memory = new MemoryManager(store);
+    assert.equal(existsSync(legacy), false);
+    const path = 'long_term/global/user_profile.md';
+    const original = memory.readMarkdownFile(path)!.content;
+    const card = memory.createProposal({ suggestedTarget: path, sourceSession: 'test', content: 'retry once' });
+    const lock = join(dir, 'long_term/.git/index.lock');
+    writeFileSync(lock, '');
+    assert.throws(() => memory.approveProposal(card.candidateId));
+    assert.equal(memory.readMarkdownFile(path)!.content, original);
+    rmSync(lock);
+    memory.approveProposal(card.candidateId);
+    assert.equal(memory.readMarkdownFile(path)!.content.match(/retry once/g)?.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('0-token workspace scaffold, RRULE parsing, automation adopt/history/clear, and perf guards', async () => {
+  const sampleBase = {
+    id: 's-sample',
+    title: 'Sample',
+    prompt: 'Do thing',
+    scheduledAt: '2026-12-05T04:00:00Z',
+    status: 'active' as const,
+    target: { kind: 'new', create: {} } as ScheduleTarget,
+  };
+  const weekdaysOnly = 'DTSTART;TZID=UTC:20261204T090000\nRRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR';
+  const draft = scheduleToFormDraft({ ...sampleBase, kind: 'rrule', rrule: weekdaysOnly });
+  assert.equal(draft.frequency, 'rrule');
+  assert.equal(buildScheduleTimingPayload(draft).timing.rrule, weekdaysOnly);
+  const monthly = { ...defaultScheduleFormDraft(), frequency: 'monthly' as const, date: '2027-02-12', monthDay: 31 };
+  assert.match(String(buildScheduleTimingPayload(monthly).timing.rrule), /:20270331T/);
+  const ny = { date: '2026-07-01', time: '09:00', timeZone: 'America/New_York' };
+  assert.equal(zonedReminderIso(ny), '2026-07-01T13:00:00.000Z');
+  assert.equal(zonedReminderIso({ ...ny, date: '2026-11-01', time: '01:30' }), '2026-11-01T05:30:00.000Z');
+  assert.throws(() => zonedReminderIso({ ...ny, date: '2026-03-08', time: '02:30' }), /不存在/);
+  // 1) RRULE parsing & relative time formatting
+  assert.equal(
+    formatScheduleRule({
+      ...sampleBase,
+      kind: 'rrule',
+      rrule: 'DTSTART;TZID=Asia/Shanghai:20261205T120000\nRRULE:FREQ=DAILY;COUNT=1',
+    }),
+    '仅一次',
+  );
+  assert.equal(
+    isOneShotSchedule({
+      ...sampleBase,
+      kind: 'rrule',
+      rrule: 'DTSTART;TZID=Asia/Shanghai:20261205T120000\nRRULE:FREQ=DAILY;COUNT=1',
+    }),
+    true,
+  );
+  assert.equal(
+    formatScheduleRule({
+      ...sampleBase,
+      kind: 'rrule',
+      rrule: 'DTSTART;TZID=Asia/Shanghai:20261205T093000\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE',
+    }),
+    '每周一、三 09:30',
+  );
+  assert.equal(
+    formatScheduleRule({
+      ...sampleBase,
+      kind: 'rrule',
+      rrule: 'DTSTART;TZID=Asia/Shanghai:20261205T080000\nRRULE:FREQ=MONTHLY;BYMONTHDAY=15',
+    }),
+    '每月 15 日 08:00',
+  );
+  assert.equal(
+    formatScheduleRule({
+      ...sampleBase,
+      kind: 'rrule',
+      rrule: 'RRULE:FREQ=HOURLY;INTERVAL=2',
+    }),
+    '每 2 小时',
+  );
+  assert.match(
+    formatRelativeScheduleTime('2026-12-05T04:00:00Z', new Date('2026-12-05T02:00:00Z').getTime()),
+    /2小时后/,
+  );
+
+  // 2) Full HTTP + router + tool integration for 0-token scaffold, automation fusion, and perf guards
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-autopilot-v06-'));
+  const wsA = join(dir, 'ws-alpha');
+  const wsB = join(dir, 'ws-beta');
+  mkdirSync(wsA, { recursive: true });
+  mkdirSync(wsB, { recursive: true });
+
+  const nativeItems: NativeSchedule[] = [
+    {
+      id: 'sched-reuse',
+      title: '每日巡检',
+      prompt: '检查线上指标',
+      kind: 'rrule',
+      rrule: 'DTSTART;TZID=Asia/Shanghai:20261205T090000\nRRULE:FREQ=DAILY',
+      scheduledAt: '2026-12-05T01:00:00Z',
+      status: 'active',
+      target: { kind: 'new_once', sessionId: 'pending-sess', create: { cwd: wsA } },
+      updatedAt: 'rev-1',
+    },
+    {
+      id: 'sched-ended',
+      title: '已完成提醒',
+      prompt: '历史提醒',
+      kind: 'at',
+      scheduledAt: '2026-12-01T00:00:00Z',
+      status: 'ended',
+      target: { kind: 'new', create: { cwd: wsB } },
+      updatedAt: 'rev-2',
+    },
+  ];
+  let inactiveCleared = 0;
+
+  const scheduleService: DshScheduleService = {
+    catalog: async () => nativeItems.map((item) => ({ ...item })),
+    remoteCreate: async (input) => {
+      const created: NativeSchedule = {
+        id: `sched-created-${nativeItems.length + 1}`,
+        title: String(input.title || '新建'),
+        prompt: String(input.prompt || ''),
+        kind: 'every',
+        everySeconds: 86400,
+        scheduledAt: '2026-12-05T04:00:00Z',
+        status: 'active',
+        target: input.target as ScheduleTarget,
+        updatedAt: 'rev-new',
+      };
+      nativeItems.push(created);
+      return created;
+    },
+    remoteEdit: async (input) => {
+      const idx = nativeItems.findIndex((i) => i.id === input.id);
+      assert.ok(idx >= 0, `schedule not found: ${input.id}`);
+      if (input.delete) {
+        nativeItems.splice(idx, 1);
+        return { deleted: true };
+      }
+      const next = { ...nativeItems[idx]!, ...(input.patch as Partial<NativeSchedule>), updatedAt: 'rev-edited' } as NativeSchedule;
+      nativeItems[idx] = next;
+      return next;
+    },
+    run: async () => ({ triggered: true }),
+    remoteHistory: async (input) => ({
+      id: input.id,
+      records: [
+        {
+          id: 'h-1',
+          scheduledAt: '2026-12-05T01:00:00Z',
+          deliveredAt: '2026-12-05T01:00:02Z',
+          status: 'delivered',
+          targetSessionId: 'hist-sess-1',
+        },
+      ],
+      earlierRecordsUnavailable: false,
+      earlierRecordsPruned: false,
+    }),
+    deleteInactive: async () => {
+      inactiveCleared += 1;
+      for (let i = nativeItems.length - 1; i >= 0; i--) {
+        if (nativeItems[i]!.status === 'ended') nativeItems.splice(i, 1);
+      }
+      return { deleted: 1 };
+    },
+  };
+
+  const { ctx, agents, emit, disposeFiber } = createFakeDshContext({ scheduleService });
+  ctx.workspaceRegistry!.list = () => [
+    { id: 'ws:alpha', path: wsA, title: 'Alpha' },
+    { id: 'ws:beta', path: wsB, title: 'Beta' },
+  ];
+
+  const app = createAutopilot(ctx, { stateDir: dir, defaultCwd: wsA, heartbeatMinutes: 60 });
+  const server = createServer((req, res) => void app.bridge.handleHttp(req, res));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const base = `http://127.0.0.1:${addr.port}/api/autopilot`;
+
+  try {
+    // 2a) 0-Token bootstrap creates 4 global + 4 per-workspace .md files in a single Git commit, zero LLM tokens
+    const bootRes = await fetch(`${base}/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ generateMissingProfiles: false, ensureMaster: true }),
+    });
+    assert.equal(bootRes.status, 200);
+    const boot = await bootRes.json();
+    assert.equal(boot.masterReady, true);
+    assert.equal(boot.workspaces.length, 2);
+    for (const ws of boot.workspaces) {
+      assert.equal(ws.boardReady, true);
+      assert.equal(ws.scratchpadReady, true);
+      assert.equal(ws.rulesReady, true);
+      assert.equal(ws.profileFileReady, true);
+      assert.equal(ws.profileReady, false, 'template placeholder must NOT count as filled profile');
+    }
+
+    // Placeholder templates must NOT be injected into Master or Worker system prompts (0 extra tokens)
+    const masterAgent = agents.get('autopilot-master')!;
+    assert.ok(masterAgent);
+    const masterPromptText = [...masterAgent.sections.values()].map((fn) => fn()).join('\n');
+    assert.doesNotMatch(masterPromptText, /autopilot:template/, 'placeholder template marker must not leak into prompt');
+    assert.doesNotMatch(masterPromptText, /尚未由 AI 或用户填充/, 'unfilled profile template must not consume Master tokens');
+
+    // Long-term Git working tree must be clean after 0-token scaffold
+    const auditAfterBoot = await app.memory.dual.auditLongTermDirtyStateAsync();
+    assert.equal(auditAfterBoot.clean, true, '0-token scaffold must auto-commit long_term templates cleanly');
+
+    // Writing real content into profile.md strips template placeholder and flips profileReady=true
+    const alphaProfilePath = boot.workspaces[0].profileRelPath as string;
+    const putRes = await fetch(`${base}/memory/file`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: alphaProfilePath, content: '# Alpha 画像\n\n核心 TypeScript 服务。' }),
+    });
+    assert.equal(putRes.status, 200);
+    const bootAfterEdit = await (await fetch(`${base}/bootstrap`)).json();
+    assert.equal(bootAfterEdit.workspaces[0].profileReady, true);
+    assert.equal(bootAfterEdit.workspaces[1].profileReady, false);
+
+    // 2b) Lazy Git history: ?includeGit=0 omits gitHistory; /memory/git/history loads it on demand
+    const memNoGit = await (await fetch(`${base}/memory/files?includeGit=0`)).json();
+    assert.deepEqual(memNoGit.gitHistory, []);
+    const gitHist = await (await fetch(`${base}/memory/git/history?limit=10`)).json();
+    assert.ok(Array.isArray(gitHist.gitHistory) && gitHist.gitHistory.length >= 1);
+
+    // 2c) Automation routes: delivery history, adopt into Kanban, clear ended
+    const histRes = await (await fetch(`${base}/schedules/sched-reuse/history?limit=10`)).json();
+    assert.equal(histRes.history.id, 'sched-reuse');
+    assert.equal(histRes.history.records.length, 1);
+    assert.equal(histRes.history.records[0].targetSessionId, 'hist-sess-1');
+
+    const adoptRes = await fetch(`${base}/schedules/sched-reuse/adopt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(adoptRes.status, 201);
+    const { task: adoptedTask } = await adoptRes.json();
+    assert.equal(adoptedTask.schedule?.scheduleId, 'sched-reuse');
+    const rebound = nativeItems.find((i) => i.id === 'sched-reuse')!;
+    const retarget = await fetch(`${base}/schedules/sched-reuse`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ patch: { target: { kind: 'new', create: {} } } }),
+    });
+    assert.equal(retarget.status, 409);
+    assert.deepEqual(rebound.target, { kind: 'session', sessionId: adoptedTask.sessionId });
+
+    const clearRes = await fetch(`${base}/schedules/inactive`, { method: 'DELETE' });
+    assert.equal(clearRes.status, 200);
+    assert.equal(inactiveCleared, 1);
+    assert.equal(nativeItems.some((i) => i.id === 'sched-ended'), false);
+
+    // 2d) Master tool autopilot_task_create supports schedule binding atomically
+    const createTool = masterAgent.tools.get('autopilot_task_create')!;
+    assert.ok(createTool);
+    const toolOut = await createTool.execute(
+      {
+        title: '每日依赖审计',
+        prompt: '运行 npm audit 并汇总高危漏洞',
+        cwd: wsB,
+        schedule: { mode: 'recurring', summary: '每天 09:00', timing: { kind: 'every', every_seconds: 86400 } },
+      },
+      {} as never,
+    );
+    const toolText = typeof toolOut === 'string' ? toolOut : JSON.stringify(toolOut);
+    assert.match(toolText, /sched-created-/);
+    assert.ok(app.store.listTasks().some((t) => t.title === '每日依赖审计' && t.schedule?.scheduleId));
+
+    // 2e) Performance guards: /snapshot must NOT call master.session.snapshotEvents(), and unmanaged agent/status must NOT broadcast SSE
+    let snapshotEventsCalls = 0;
+    Object.defineProperty(masterAgent, 'session', {
+      configurable: true,
+      value: {
+        snapshotEvents: () => {
+          snapshotEventsCalls += 1;
+          return masterAgent.events;
+        },
+      },
+    });
+    const snapRes = await fetch(`${base}/snapshot`);
+    assert.equal(snapRes.status, 200);
+    assert.equal(snapshotEventsCalls, 0, '/snapshot must use O(1) getMasterTelemetrySummary without calling snapshotEvents()');
+
+    // Unmanaged session status event must NOT trigger SSE broadcast
+    const sseChunks: string[] = [];
+    const sseController = new AbortController();
+    const ssePromise = fetch(`${base}/events`, { signal: sseController.signal }).then(async (res) => {
+      const reader = res.body!.getReader();
+      const dec = new TextDecoder();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseChunks.push(dec.decode(value));
+      }
+    }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 40));
+    const beforeCount = sseChunks.length;
+    emit('agent/status', { agent: { id: 'unrelated-native-chat-999' }, status: 'running' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sseChunks.length, beforeCount, 'unmanaged session agent/status must not broadcast SSE');
+    emit('agent/status', { agent: agents.get(adoptedTask.sessionId), status: 'running' });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(sseChunks.length > beforeCount, 'managed worker session agent/status must broadcast SSE');
+    sseController.abort();
+    await ssePromise;
+  } finally {
+    disposeFiber();
+    server.closeAllConnections();
+    server.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

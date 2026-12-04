@@ -18,11 +18,11 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Version-v0.5.1-0EA5E9?style=flat-square&logoColor=white" alt="Version v0.5.1" />
+  <img src="https://img.shields.io/badge/Version-v0.6.0-0EA5E9?style=flat-square&logoColor=white" alt="Version v0.6.0" />
   <img src="https://img.shields.io/badge/DeepSeek_Harness-%3E%3D%200.2.2--rc.5-6366F1?style=flat-square" alt="DSH 0.2.2-rc.5+" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D%2022.19-10B981?style=flat-square&logo=node.js&logoColor=white" alt="Node 22.19+" />
   <img src="https://img.shields.io/badge/Runtime_Deps-0-0F172A?style=flat-square" alt="Zero Runtime Dependencies" />
-  <img src="https://img.shields.io/badge/Tests-22%2F22_Passing-22C55E?style=flat-square" alt="22 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-33%2F33_Passing-22C55E?style=flat-square" alt="33 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -61,29 +61,31 @@ The moment you juggle **5 codebases, 3 background experiments, and a dozen spont
 | Capability | Manual DSH | With **Automatic** |
 | :--- | :--- | :--- |
 | **Dispatch & Routing** | Pick workspace → open session → pick model → explain context | Hit **`Alt+K`** anywhere, drop one sentence—Master reads workspace profiles, **picks the right repo, and dispatches automatically** |
-| **Global Visibility** | Click through workspaces and scroll threads to check status | Dedicated sidebar **Master + Kanban** twin entries; 5-column auto-collapsing board surfaces every `Running` and `Needs You` item at a glance |
+| **Global Visibility** | Click through workspaces and scroll threads to check status | Dedicated sidebar **Master + Kanban (Automation)** twin entries; 3-view workbench (`Kanban / Automation / Memory`) |
 | **Prompt KV-Cache** | Dynamic system prompts recalculate every step, busting prefix cache | **100% byte-frozen `systemPrompt`** between compactions; live state & memory diffs flow via append-only tail deltas + live top-bar KV telemetry |
 | **Long-Running Heartbeats** | Heartbeats pollute the main thread until it compacts repeatedly | **3-Tier Wakeup Funnel**: 0-Token Gatekeeper → Cheap Ephemeral Triage (`NO_ACTION` dropped silently) → Escalate only real decisions to Master |
-| **Memory & Project Context** | Lost after compaction, or dumped into your business git repos | Isolated `~/.dsh/autopilot` **Dual-Track Memory**: 0-approval `runtime/` + approval-gated, **Git-audited `long_term/`** + bundled memory skill |
-| **Scheduling & External Hooks** | Tasks, cron jobs, and external scripts live in separate silos | Unified task creation (**Triage / Now / Scheduled / Recurring via native `dsh-schedule`**) + **`autopilot-push`** CLI for GPU, CI, and Cron events |
+| **Memory & Project Context** | Lost after compaction, or dumped into your business git repos | Isolated `~/.dsh/autopilot` **0-Token Scaffold + Dual-Track Memory**: 0-approval `runtime/` + approval-gated, **Git-audited `long_term/`** + bundled memory skill |
+| **Scheduling & External Hooks** | Tasks, native automations, and external scripts live in separate silos | **Native DSH Automation Integration**: status pills, delivery history, one-click `Adopt to Kanban`, timezone-accurate reminders + **`autopilot-push`** CLI |
 
 ---
 
 ## Five Breakthroughs
 
-### 01 · Native Twin Sidebar + Invisible Master + Instant `Alt+K`
+### 01 · Native Twin Sidebar + DSH Design System + Instant `Alt+K`
 Instead of bolting on a separate chat wrapper, **Automatic melts directly into native DSH**:
-- **Front-of-Sidebar Twin Entries**: Dedicated **Master Assistant** (`order: -101`, preserving 100% of native DSH image, attachment, reasoning, and tool rendering with an auto-docked right-hand mini Kanban) and **Kanban Workbench** (`order: -100`, with a live needs-attention badge).
+- **Front-of-Sidebar Twin Entries**: Dedicated **Master Assistant** (`order: -101`, preserving 100% of native DSH image, attachment, reasoning, and tool rendering with an auto-docked right-hand mini Kanban) and **Kanban (Automation)** (`order: -100`, with a live needs-attention badge and automatic hiding of the duplicate native Automations sidebar row).
+- **100% DSH-Native UI Primitives & Fast Rendering**: Custom `--dsw-*` dropdowns (`DshSelect`), toggles (`DshSwitch`), filter pills, grouped form cards, and an additive **`SkillPicker`** styled after DSH's `/` menu—zero native `<select>` or `<fieldset>` clutter, single lightweight `/snapshot` cold start, and memoized/isolated rendering.
 - **Zero-Footprint Internal Home**: Master and ephemeral background sessions (`autopilot-triage-*`, `autopilot-distill-*`) live strictly inside `~/.dsh/autopilot`—**never polluting `~` or your business repositories**—and automatically hide duplicate rows and internal workspace groups in the sidebar.
 - **Capture From Anywhere**: Press **`Alt+K`** on any screen to open a single-line capture bar and hand off a task immediately; destructive or high-frequency board actions include a **5-second Undo Toast**.
 
 ---
 
-### 02 · Hermes-Style 5-Column Kanban × Unified Automation
-Rough ideas, scheduled follow-ups, live runs, approvals, and recurring jobs converge into one clean workspace styled with native DSH `--dsw-alias-*` tokens and crisp monochrome SVG icons:
+### 02 · Hermes-Style 5-Column Kanban × Full Native Automation Integration
+Rough ideas, scheduled follow-ups, live runs, approvals, and every native DSH recurring schedule converge into one 3-tab workbench (`Kanban` · `Automation` · `Memory Hub`):
 - **5 Auto-Collapsing Columns**: `Triage → Scheduled / Later → Running → Needs You / Blocked → Done`. Live `running` state is always projected from DSH runtime—never persisted to disk—eliminating phantom "stuck running" cards after restarts.
-- **Command Strip + Slide-Out Side Drawer**: Quick-dispatch bar to Master, `BoardSwitcher` workspace filter, real-time search, and manual **`Nudge`** scan; click any card to open a **Side Drawer** with 0-Token Markdown editing, one-click Master **Specify / Decompose** for triage items, live session tails, and bound schedule controls.
-- **Automation Built Into Every Task**: Create a task once and pick **Triage / Run Now / Run at Due Time (silent board resurface or auto-wake worker) / Recurring (backed by native `dsh-schedule`)**. Acknowledging a recurring report automatically rolls the card back into `Scheduled` for the next run.
+- **1:1 Native DSH Automation Parity**: Filter by `Active / Paused / Ended / All`, search, clear ended schedules, inspect paginated **delivery history**, or click **`Adopt to Kanban`** on any standalone schedule to bind a dedicated Worker card. `NativeScheduleCard` renders human-readable `RRULE` rules (`FREQ=DAILY;COUNT=1` → one-shot) and relative countdowns, opens a full edit drawer on click, preserves complex `RRULE` rules on title-only edits, and locks target sessions for Kanban-bound tasks.
+- **Command Strip + Slide-Out Side Drawer**: Quick-dispatch bar to Master, workspace `DshSelect` filter, real-time search, and manual **`Nudge`** scan; click any card to open a **Side Drawer** with 0-Token Markdown editing, per-task additive **`SkillPicker`**, one-click Master **Specify / Decompose**, live session tails, and bound schedule controls.
+- **Automation Built Into Every Task**: Split header button `+ New [▾]` unifies **Triage / Run Now / One-Shot Scheduled (timezone-accurate) / Recurring (native `dsh-schedule`, safely skipping nonexistent monthly dates like Feb 31)**; Master's `autopilot_task_create` likewise prioritizes Kanban-backed scheduled tasks with atomic rollback.
 
 ---
 
@@ -104,21 +106,24 @@ A persistent coordinator is only as sharp as its signal-to-noise ratio. Automati
 
 ---
 
-### 05 · File-First Dual-Track Memory × Git Security Audit × Bundled Skill
+### 05 · File-First Dual-Track Memory × 0-Token Scaffold × Git Audit & Rollback
 Inspired by Magpie's File-First architecture, every memory lives in plain, human-editable `.md` files—**transparent, auditable, and zero black boxes**:
 
+- **0-Token One-Click Scaffold + Lossless v0.3 Migration**: On startup or via **One-Click Init (0 Token)** in **Settings → Autopilot**, Automatic idempotently provisions 4 global files + 4 core files per workspace (`profile.md`, `rules.md`, `board.md`, `scratchpad.md`) in a single Git commit. Unfilled placeholder templates are excluded from LLM context (0 extra tokens). Legacy `memory/` directories migrate losslessly with graceful fallback when Git is unavailable.
 - **Strict Track Separation & Single Source of Truth**:
   - **System A · Runtime Memory (`runtime/`)**: Agents write `dispatch_state.md`, `board.md`, `scratchpad.md`, and `plans/*.md` with **zero approval friction** (protected by file locks + atomic rename). `board.md` mechanical YAML headers are auto-projected from `tasks.json`, eliminating status drift forever.
-  - **System B · Long-Term Memory (`long_term/`)**: User preferences, assistant persona, project rules, topical knowledge, and ≤300-token workspace profiles (**`profile.md`**) enter only via **Memory Hub approval or direct editor save**, automatically recorded with a Git commit and picked up on the next turn via `FileMemoCache` (stat + SHA-256).
-  - **Host-Side Git Dirty Audit**: Because agents have native file tools, the real guardrail lives on the host—continuously checking `git status` on `long_term/` and surfacing an instant security alert banner with **Diff / One-Click Revert / Confirm Commit** if anything bypasses approval.
-- **Zero-API-Key Distillation & One-Click Workspace Profiles**: Pick your `memoryModel` right in Memory Hub—no separate external API key required. Click **Distill Now** to launch an isolated ephemeral session (`autopilot-distill-*`) that mines recent turns into reviewable proposals, or click **Generate Profile** on any repo to build its `profile.md` proposal automatically.
-- **Converged 4-Tool Surface + Out-of-the-Box Skill**: Memory & sync collapse cleanly into 4 orthogonal tools (`autopilot_context_sync`, `autopilot_memory_find`, `autopilot_runtime_write`, `autopilot_memory_propose`) while delegating full-file reads to native DSH read/grep tools. Ships with the pre-enabled **[`autopilot-memory`](./skills/autopilot-memory/SKILL.md)** skill (`2-Action` flush, `3-Strike` error escalation, `5-Question` restart check, and pre/post-compaction hygiene)—zero manual symlinking required.
+  - **System B · Long-Term Memory (`long_term/`)**: User preferences, assistant persona, project rules, topical knowledge, and ≤300-token workspace profiles (**`profile.md`**) enter only via **Memory Hub approval or direct editor save**, automatically recorded with a Git commit (with automatic rollback on commit failure so retries never duplicate entries) and picked up on the next turn via `FileMemoCache` (stat + SHA-256).
+  - **Host-Side Git Dirty Audit & Lazy Version Rollback**: Continuously checks `git status` on `long_term/` and surfaces an instant security alert banner if anything bypasses approval. Memory Hub lazy-loads Git commit history, commit diffs, and single-file or full-repo revert.
+- **Unified Filter/Search + Incremental Session Journals + AI Consolidation + Context Preview**:
+  - Unified track/workspace filter + single input (live tree filtering + Enter for bilingual Chinese bigram + English full-text search across both tracks);
+  - Complete session transcripts persist incrementally to JSONL with batch-level distillation cursors; trigger **Distill Now** (zero API key via `memoryModel`), **AI Consolidation** (`replace_section` proposals with exact heading-level matching), archive restore, and non-mutating **Frozen Context Preview** for Master & Workers.
+- **Converged 4-Tool Surface + Registered Global `/` Skill**: Memory & sync collapse cleanly into 4 orthogonal tools (`autopilot_context_sync`, `autopilot_memory_find`, `autopilot_runtime_write`, `autopilot_memory_propose`). Ships with **[`autopilot-memory`](./skills/autopilot-memory/SKILL.md)** registered directly into DSH's global skill catalog and controlled by a dedicated toggle in **Settings → Autopilot**.
 
 ---
 
 ## 4-Role Model Orchestration: Put Every Token to Work
 
-Switch any role live from the Kanban **Defaults** drawer or Memory Hub header—no restart required:
+Switch any role live from **Settings → Autopilot**—no restart required:
 
 | Role | Setting | Responsibility | Recommended Choice |
 | :--- | :--- | :--- | :--- |
@@ -133,7 +138,7 @@ Switch any role live from the Kanban **Defaults** drawer or Memory Hub header—
 
 ```mermaid
 flowchart TB
-  User["User Surfaces<br/>Sidebar Master · Kanban Workbench · Alt+K Quick Capture"]
+  User["User Surfaces<br/>Sidebar Master · Kanban (Automation) · Alt+K Quick Capture"]
 
   subgraph Funnel["3-Tier Wakeup & Routing Engine"]
     L1["Tier 1: Deterministic Gatekeeper (0 Tokens)<br/>Snooze · Deadline · Busy Guard · QuietHours"]
@@ -179,7 +184,7 @@ Requires **Node.js `>= 22.19.0`** (Node 24 recommended) and **DeepSeek Harness `
    @zhper-liang/dsh-autopilot
    ```
 
-3. Select **Enable now** if prompted. Look for **Master Assistant** and **Kanban** in the sidebar. Restart the current DSH instance if prompted.
+3. Select **Enable now** if prompted. Look for **Master Assistant** and **Kanban (Automation)** in the sidebar. Restart the current DSH instance if prompted.
 
 You can also paste the GitHub repository URL, `https://github.com/zhper-liang/automatic`, into the same field.
 
@@ -196,9 +201,9 @@ See the [deployment guide](./docs/GUIDE.md) for local, offline, and development 
 
 ### 2. First 60 Seconds Inside DSH
 
-1. **Open `Kanban` → `Defaults`**: Pick your 4 role models (`masterModel`, `workerDefaultModel`, `triageModel`, `memoryModel`). The bundled `autopilot-memory` skill is already enabled by default.
-2. **Switch to `Memory Hub` → Click `Generate Profile` on your active repos**: A lightweight worker inspects repo docs and proposes a ≤300-token `profile.md`. Approve it so Master understands your projects immediately.
-3. **Press `Alt+K` anywhere (or use the top Quick Dispatch bar)**: Describe a task in plain language—Master automatically selects the right workspace, spins up an isolated worker, and streams status back to Kanban.
+1. **Open `Settings` → `Autopilot`**: Pick your 4 role models (`masterModel`, `workerDefaultModel`, `triageModel`, `memoryModel`), verify `autopilot-memory` is enabled, and click **One-Click Init (0 Token)** to scaffold all workspace memory templates and the Master session.
+2. **Generate Workspace Profiles right in `Settings` → `Autopilot`**: Click **Generate Profile** on active repos so a lightweight worker proposes a ≤300-token `profile.md`; approve it in **Memory Hub** so Master understands every project.
+3. **Press `Alt+K` anywhere, use the Kanban Quick Dispatch bar, or switch to the `Automation` tab**: Master routes ad-hoc tasks automatically, while all recurring/scheduled jobs live in one unified view with one-click **Adopt to Kanban**.
 4. **Click `Master Assistant` in the sidebar**: Enjoy the full native DSH chat with an auto-docked mini Kanban on the right and a live KV telemetry badge on top.
 
 ### 3. Wire External Events Into Your Autopilot (GPU / CI / Cron / Git Hooks)
@@ -222,10 +227,10 @@ npm run push -- --candidate "Training logs always live under /data/logs" --layer
 
 | Metric | Detail |
 | :--- | :--- |
-| **Runtime Dependencies** | **`0`** (Node built-ins only + host-provided React & DSH `--dsw-alias-*` theme tokens) |
-| **Package Footprint** | **16 files / ~135 kB** tarball (prebuilt pure-ESM `lib/index.js` + `lib/client.js` + `skills/`) |
-| **Security & Concurrency** | DSH trust fence on `/api/autopilot/*`; isolated Git audit on `long_term/`; `flock` + atomic writes |
-| **Lifecycle & Verification** | Leak-free Cordis 4 `ctx.effect` teardown; **22 automated end-to-end tests** (including `node_modules` install sandbox without `src/`) |
+| **Runtime Dependencies** | **`0`** (Node built-ins only + host-provided React & DSH `--dsw-*` theme tokens) |
+| **Package Footprint** | **18 files / ~181 kB** tarball (prebuilt pure-ESM `lib/index.js` + `lib/client.js` + `skills/`) |
+| **Security & Concurrency** | DSH trust fence on `/api/autopilot/*`; isolated Git audit on `long_term/` (graceful startup without Git); `flock` + atomic writes |
+| **Lifecycle & Verification** | Leak-free Cordis 4 `ctx.effect` teardown; **33 automated end-to-end tests** (including `node_modules` sandbox & mounted client bundle tests) |
 
 <details>
 <summary><strong>Expand Repository Layout & Local Dev Commands</strong></summary>
@@ -233,6 +238,7 @@ npm run push -- --candidate "Training logs always live under /data/logs" --layer
 ```text
 automatic/                            # Repository root (npm package: @zhper-liang/dsh-autopilot)
 ├── LICENSE                           # MIT License
+├── CHANGELOG.md                      # Version release history
 ├── README.md                         # Chinese homepage (default)
 ├── README.en.md                      # English homepage
 ├── cordis.bundle.yml                 # Default DSH plugin bundle patch
@@ -241,7 +247,7 @@ automatic/                            # Repository root (npm package: @zhper-lia
 │   └── autopilot-memory/             # Bundled, pre-enabled dual-track memory & self-compaction skill
 │       ├── SKILL.md                  # Core instructions (4 tools, routing, 5 rules, compaction hygiene)
 │       ├── examples.md               # Good vs. bad examples for retrieval, proposals & recovery
-│       └── templates/                # dispatch_state / board / profile / scratchpad templates
+│       └── templates/                # dispatch_state / board / profile / rules / scratchpad templates
 ├── scripts/
 │   ├── build-host.mjs                # esbuild pure-ESM host bundler -> lib/index.js
 │   ├── build-client.mjs              # esbuild DSH browser bundler -> lib/client.js
@@ -249,43 +255,41 @@ automatic/                            # Repository root (npm package: @zhper-lia
 ├── src/
 │   ├── index.ts                      # Cordis plugin entry apply(ctx, config)
 │   ├── types.ts                      # Core domain types & minimal DSH runtime contracts
-│   ├── router.ts                     # Master/Worker/Triage/Distill routing, 5-column projection & SSE
+│   ├── router.ts                     # Master/Worker/Triage/Distill routing, schedule binding/adoption & SSE
+│   ├── schedule.ts                   # Native RRULE parsing, human-readable rules, countdowns & timing payloads
 │   ├── context-sync.ts               # Phase 1 KV-Safe frozen prefix & dual-threshold tail sync engine
 │   ├── telemetry.ts                  # Phase 0 KV cache hit-rate & prompt mutation telemetry
 │   ├── triage.ts                     # Phase 2 ephemeral budget-model triage coordinator
-│   ├── skills.ts                     # Bundled skills/* discovery, catalog merge & prompt injection
+│   ├── skills.ts                     # Bundled skills/* discovery, DSH skill registration & prompt injection
 │   ├── prompts.ts                    # Master / Worker / Triage / Distill / Profile prompt builders
-│   ├── tools.ts                      # Converged 4 memory/sync tools + task/workspace/triage tools
+│   ├── tools.ts                      # Converged 4 memory/sync tools + task/schedule/workspace/triage tools
 │   ├── heartbeat.ts                  # Deterministic gatekeeper, snooze wakeup & manual Nudge
 │   ├── inbox.ts                      # Persistent EventInbox with dedupeKey & sequential drain
 │   ├── filememo.ts                   # Magpie-style FileMemoCache (stat + SHA-256), atomic write & lock
-│   ├── dual-memory.ts                # long_term (Git audit) / runtime (board projection) / inbox store
-│   ├── memory.ts                     # Unified memory find, proposal workflow, tidy & distillation
-│   ├── store.ts                      # Atomic tasks / settings persistence
-│   ├── bridge.ts                     # Same-origin /api/autopilot/* REST + SSE + audit/telemetry routes
+│   ├── dual-memory.ts                # long_term (Git audit/revert) / runtime (0-token scaffold/board) / inbox
+│   ├── legacy-memory.ts              # Lossless v0.3 memory/ migration to dual-track & inbox
+│   ├── memory-items.ts               # Memory item identity normalization & exact line/section edits
+│   ├── session-journal.ts            # Incremental JSONL session journals & batch distillation cursors
+│   ├── memory.ts                     # Bilingual search, proposal approval, tidy report & AI consolidation
+│   ├── store.ts                      # Cached atomic tasks / settings persistence
+│   ├── bridge.ts                     # Same-origin /api/autopilot/* REST + SSE + history/adopt/git routes
 │   ├── notify.ts                     # Outbox mobile push adapter (Bark / ntfy / Feishu / Generic)
-│   └── client/                       # DSH Web UI half (React + native --dsw-alias-* CSS variables)
+│   └── client/                       # DSH Web UI (DshPrimitives, AutomationView, Settings, MemoryHub)
 ├── lib/
 │   ├── index.js                      # Prebuilt pure-ESM host entry (node_modules-safe)
 │   └── client.js                     # Prebuilt browser module (window.__ModuleLoader__ format)
 ├── docs/                             # Detailed PRD, architecture, memory specs, guide & code index
 └── test/
-    ├── autopilot.test.ts             # Host end-to-end, Phase 0–4, memory model & HTTP/SSE tests
-    └── client-bundle.test.ts         # Browser VM load, node_modules package install & CLI tests
+    ├── autopilot.test.ts             # Host end-to-end, Phase 0–4, migration, 0-token scaffold, schedule & perf tests
+    └── client-bundle.test.ts         # Browser VM load, mounted UI routes, node_modules install & CLI tests
 ```
 
 ```sh
 # Install development dependencies from the lockfile
 npm ci
 
-# Strict TypeScript typecheck
-npm run typecheck
-
-# Build both host and browser bundles (lib/index.js + lib/client.js; runs automatically on npm pack/publish)
-npm run build
-
-# Run all 22 automated unit & packaging tests
-npm test
+# Run typecheck, host+client build, and all 33 automated tests
+npm run check
 ```
 
 </details>
@@ -298,11 +302,12 @@ npm test
 
 | Document | Highlights |
 | :--- | :--- |
-| [Deployment & Usage Guide (GUIDE.md)](./docs/GUIDE.md) | Mounting profiles, 4-role model setup, KV telemetry checks, Memory Hub workflow & CLI push |
-| [Product Requirements (PRD.md)](./docs/PRD.md) | Hub-and-Spoke positioning, Non-Goals & v0.3 → v0.5 evolution |
+| [Changelog (CHANGELOG.md)](./CHANGELOG.md) | Release notes from v0.5.0 through v0.6.0 |
+| [Deployment & Usage Guide (GUIDE.md)](./docs/GUIDE.md) | Mounting profiles, 0-token init, 4-role models, Automation integration, Memory Hub & CLI push |
+| [Product Requirements (PRD.md)](./docs/PRD.md) | Hub-and-Spoke positioning, Non-Goals & v0.3 → v0.6 evolution |
 | [KV-Safe & Memory Skill Spec (MEMORY_SKILL_AND_KV.md)](./docs/MEMORY_SKILL_AND_KV.md) | Phase 0–4 spec: frozen prefix, ephemeral triage, `profile.md`, 4 tools & skill discipline |
 | [Dual-Track Memory Spec (MEMORY_CONTEXT.md)](./docs/MEMORY_CONTEXT.md) | `long_term/` × `runtime/` × `inbox/` layout, permission matrix & engineering pitfalls |
-| [System Architecture (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | Dual-end layering, 3-tier wakeup flow, invisible internal sessions & Magpie/Hermes boundaries |
+| [System Architecture (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | Dual-end layering, 3-tier wakeup flow, invisible internal sessions & Automation fusion |
 | [Engineering Conventions (CONVENTIONS.md)](./docs/CONVENTIONS.md) | DSH `0.2.2-rc.5` runtime invariants, concurrency safety & release gates |
 | [Update & Release Playbook (RELEASE.md)](./docs/RELEASE.md) | GitHub Actions CI/CD, 5-step release workflow, local DSH upgrade & rollback guide |
 | [Code & Module Index (INDEX.md)](./docs/INDEX.md) | 1-minute map of every source module, bundled skill & runtime state directory |

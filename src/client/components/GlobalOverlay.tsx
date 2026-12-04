@@ -26,6 +26,8 @@ export function GlobalOverlay() {
           clientStore.setQuickCaptureOpen(false);
         } else if (st.createModalOpen) {
           clientStore.setCreateModalOpen(false);
+        } else if (st.selectedScheduleId) {
+          clientStore.openScheduleDrawer(null);
         } else if (st.selectedTaskId) {
           clientStore.openTaskDrawer(null);
         }

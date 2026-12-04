@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import * as api from './api.ts';
 import type {
   CatalogData,
+  CreateModalMode,
   HeartbeatResult,
   MemoryCandidate,
   MemoryItem,
@@ -34,17 +35,21 @@ export interface ClientStoreState {
   snapshot: SnapshotData | null;
   tasksBySession: ReadonlyMap<string, TaskView>;
   catalog: CatalogData | null;
+  catalogError: string | null;
   schedules: SchedulesState;
   memoryLibrary: MemoryLibraryState;
   loading: boolean;
   error: string | null;
   activeTab: WorkbenchTab;
   selectedTaskId: string | null;
+  selectedScheduleId: string | null;
+  pendingMemoryFile: string | null;
   selectedWorkspace: string;
   searchQuery: string;
   nudging: boolean;
   quickCaptureOpen: boolean;
   createModalOpen: boolean;
+  createModalMode: CreateModalMode;
   undoToast: UndoToastState | null;
 }
 
@@ -54,17 +59,21 @@ const INITIAL_STATE: ClientStoreState = {
   snapshot: null,
   tasksBySession: EMPTY_TASK_MAP,
   catalog: null,
+  catalogError: null,
   schedules: { available: true, items: [], loading: false, error: null },
   memoryLibrary: { files: [], proposals: [], archivedProposals: [], gitHistory: [], loading: false, error: null },
   loading: true,
   error: null,
   activeTab: 'kanban',
   selectedTaskId: null,
+  selectedScheduleId: null,
+  pendingMemoryFile: null,
   selectedWorkspace: loadSavedWorkspace(),
   searchQuery: '',
   nudging: false,
   quickCaptureOpen: false,
   createModalOpen: false,
+  createModalMode: 'running',
   undoToast: null,
 };
 
@@ -87,8 +96,14 @@ export class AutopilotClientStore {
   private retryAttempt = 0;
   private disposed = false;
   private schedulesLoaded = false;
+  private memoryHubMounted = 0;
+  private lastLocalSnapshotAt = 0;
+  private lastLocalMemoryAt = 0;
+  private pendingSseFlags = { schedules: false, memory: false };
   private catalogInFlight: Promise<void> | null = null;
   private schedulesInFlight: Promise<void> | null = null;
+  private snapshotInFlight: Promise<void> | null = null;
+  private memoryInFlight: Promise<void> | null = null;
 
   getSnapshot = (): ClientStoreState => this.state;
 
@@ -121,8 +136,11 @@ export class AutopilotClientStore {
   dispose(): void {
     this.disposed = true;
     this.schedulesLoaded = false;
+    this.memoryHubMounted = 0;
     this.catalogInFlight = null;
     this.schedulesInFlight = null;
+    this.snapshotInFlight = null;
+    this.memoryInFlight = null;
     if (this.retryTimer !== undefined) {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = undefined;
@@ -146,19 +164,39 @@ export class AutopilotClientStore {
     this.listeners.clear();
   }
 
+  mountMemoryHub(): () => void {
+    this.memoryHubMounted += 1;
+    return () => {
+      this.memoryHubMounted = Math.max(0, this.memoryHubMounted - 1);
+    };
+  }
+
   private scheduleRefresh = (opts?: { schedules?: boolean; memory?: boolean }): void => {
     if (this.disposed) return;
+    if (opts?.schedules) this.pendingSseFlags.schedules = true;
+    if (opts?.memory) this.pendingSseFlags.memory = true;
     if (this.debounceTimer !== undefined) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = window.setTimeout(() => {
       this.debounceTimer = undefined;
-      void this.refreshSnapshot();
-      if (this.state.selectedTaskId || this.state.createModalOpen || (opts?.schedules && this.schedulesLoaded)) {
+      const flags = { ...this.pendingSseFlags };
+      this.pendingSseFlags = { schedules: false, memory: false };
+      const now = Date.now();
+      if (now - this.lastLocalSnapshotAt > 350) {
+        void this.refreshSnapshot();
+      }
+      if (
+        this.state.activeTab === 'automation' ||
+        this.state.selectedScheduleId ||
+        this.state.selectedTaskId ||
+        this.state.createModalOpen ||
+        (flags.schedules && this.schedulesLoaded)
+      ) {
         void this.refreshSchedules();
       }
-      if (this.state.activeTab === 'memory') {
+      if (flags.memory && this.memoryHubMounted > 0 && now - this.lastLocalMemoryAt > 350) {
         void this.refreshMemoryLibrary();
       }
-    }, 120);
+    }, 200);
   };
 
   private connectSse(): void {
@@ -181,8 +219,9 @@ export class AutopilotClientStore {
       let isMem = false;
       try {
         const data = JSON.parse((ev as MessageEvent).data || '{}') as { reason?: string };
-        isSched = typeof data.reason === 'string' && data.reason.startsWith('schedule');
-        isMem = typeof data.reason === 'string' && data.reason.startsWith('memory');
+        const reason = typeof data.reason === 'string' ? data.reason : '';
+        isSched = reason.startsWith('schedule');
+        isMem = reason.startsWith('memory') || reason === 'bootstrap' || reason === 'runtime-write';
       } catch {
         isSched = false;
         isMem = false;
@@ -239,28 +278,48 @@ export class AutopilotClientStore {
     return this.schedulesInFlight;
   }
 
-  async refreshMemoryLibrary(): Promise<void> {
-    this.setState({ memoryLibrary: { ...this.state.memoryLibrary, loading: true, error: null } });
-    try {
-      const data = await api.fetchMemoryFiles();
-      if (this.disposed) return;
-      this.setState({
-        memoryLibrary: {
-          files: data.files ?? [],
-          proposals: data.proposals ?? [],
-          archivedProposals: data.archivedProposals ?? [],
-          gitHistory: data.gitHistory ?? [],
-          audit: data.audit,
-          workspaceProfiles: data.workspaceProfiles ?? [],
-          loading: false,
-          error: null,
-        },
-      });
-    } catch (err) {
-      if (this.disposed) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setState({ memoryLibrary: { ...this.state.memoryLibrary, loading: false, error: msg } });
-    }
+  async refreshMemoryLibrary(includeGit = false): Promise<void> {
+    if (this.memoryInFlight && !includeGit) return this.memoryInFlight;
+    const job = (async () => {
+      this.setState({ memoryLibrary: { ...this.state.memoryLibrary, loading: true, error: null } });
+      try {
+        const data = await api.fetchMemoryFiles(includeGit);
+        if (this.disposed) return;
+        this.lastLocalMemoryAt = Date.now();
+        this.setState({
+          memoryLibrary: {
+            files: data.files ?? [],
+            proposals: data.proposals ?? [],
+            archivedProposals: data.archivedProposals ?? [],
+            gitHistory: includeGit || (data.gitHistory?.length ?? 0) > 0 ? (data.gitHistory ?? []) : this.state.memoryLibrary.gitHistory,
+            audit: data.audit,
+            workspaceProfiles: data.workspaceProfiles ?? [],
+            loading: false,
+            error: null,
+          },
+        });
+      } catch (err) {
+        if (this.disposed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setState({ memoryLibrary: { ...this.state.memoryLibrary, loading: false, error: msg } });
+      }
+    })();
+    const wrapped = job.finally(() => {
+      if (this.memoryInFlight === wrapped) this.memoryInFlight = null;
+    });
+    this.memoryInFlight = wrapped;
+    return wrapped;
+  }
+
+  async loadGitHistory(limit = 20): Promise<void> {
+    const res = await api.fetchMemoryGitHistory(limit);
+    if (this.disposed) return;
+    this.setState({
+      memoryLibrary: {
+        ...this.state.memoryLibrary,
+        gitHistory: res.gitHistory ?? [],
+      },
+    });
   }
 
   async refreshSchedules(): Promise<void> {
@@ -289,39 +348,69 @@ export class AutopilotClientStore {
   }
 
   async refreshSnapshot(): Promise<void> {
-    try {
-      const snapshot = await api.fetchSnapshot();
-      if (this.disposed) return;
-      const tasksBySession = new Map<string, TaskView>();
-      for (const task of snapshot.tasks) tasksBySession.set(task.sessionId, task);
-      this.setState({ snapshot, tasksBySession, loading: false, error: null });
-    } catch (err) {
-      if (this.disposed) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setState({ loading: false, error: msg });
-    }
+    if (this.snapshotInFlight) return this.snapshotInFlight;
+    const job = (async () => {
+      try {
+        const snapshot = await api.fetchSnapshot();
+        if (this.disposed) return;
+        this.lastLocalSnapshotAt = Date.now();
+        const tasksBySession = new Map<string, TaskView>();
+        for (const task of snapshot.tasks) tasksBySession.set(task.sessionId, task);
+        this.setState({ snapshot, tasksBySession, loading: false, error: null });
+      } catch (err) {
+        if (this.disposed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.setState({ loading: false, error: msg });
+      }
+    })();
+    const wrapped = job.finally(() => {
+      if (this.snapshotInFlight === wrapped) this.snapshotInFlight = null;
+    });
+    this.snapshotInFlight = wrapped;
+    return wrapped;
   }
 
   async refreshCatalog(cwd?: string): Promise<void> {
     try {
       const catalog = await api.fetchCatalog(cwd);
       if (this.disposed) return;
-      this.setState({ catalog });
-    } catch {
-      // Catalog is best-effort; keep existing options if transient failure occurs.
+      this.setState({ catalog, catalogError: null });
+    } catch (err) {
+      if (!this.disposed) this.setState({ catalogError: err instanceof Error ? err.message : String(err) });
     }
   }
 
   setActiveTab(activeTab: WorkbenchTab): void {
+    if (activeTab === 'automation') {
+      void this.ensureSchedules();
+    }
     this.setState({ activeTab });
   }
 
   openTaskDrawer(taskId: string | null): void {
     if (taskId) {
-      void this.refreshSchedules();
-      void this.refreshCatalog();
+      void this.ensureSchedules();
+      void this.ensureCatalog();
     }
-    this.setState({ selectedTaskId: taskId });
+    this.setState({ selectedTaskId: taskId, ...(taskId ? { selectedScheduleId: null } : {}) });
+  }
+
+  openScheduleDrawer(scheduleId: string | null): void {
+    if (scheduleId) {
+      void this.ensureSchedules();
+      void this.ensureCatalog();
+    }
+    this.setState({ selectedScheduleId: scheduleId, ...(scheduleId ? { selectedTaskId: null } : {}) });
+  }
+
+  openMemoryFile(relPath: string): void {
+    this.setState({ activeTab: 'memory', pendingMemoryFile: relPath });
+  }
+
+  consumePendingMemoryFile(): string | null {
+    const file = this.state.pendingMemoryFile;
+    if (file !== null) this.setState({ pendingMemoryFile: null });
+    return file;
   }
 
   setSelectedWorkspace(selectedWorkspace: string): void {
@@ -344,12 +433,15 @@ export class AutopilotClientStore {
     this.setState({ quickCaptureOpen });
   }
 
-  setCreateModalOpen(createModalOpen: boolean): void {
+  setCreateModalOpen(createModalOpen: boolean, initialMode?: CreateModalMode): void {
     if (createModalOpen) {
-      void this.refreshCatalog(this.state.snapshot?.settings.defaultCwd ?? this.state.snapshot?.defaultCwd);
+      void this.ensureCatalog(this.state.snapshot?.settings.defaultCwd ?? this.state.snapshot?.defaultCwd);
       void this.ensureSchedules();
     }
-    this.setState({ createModalOpen });
+    this.setState({
+      createModalOpen,
+      ...(initialMode ? { createModalMode: initialMode } : createModalOpen ? { createModalMode: 'running' } : {}),
+    });
   }
 
   showUndoToast(message: string, onUndo: () => Promise<void>): void {
@@ -395,8 +487,30 @@ export class AutopilotClientStore {
   }
 
   async patchSettings(patch: Record<string, unknown>): Promise<void> {
-    await api.patchSettings(patch);
-    await this.refreshSnapshot();
+    const prevSnapshot = this.state.snapshot;
+    if (prevSnapshot) {
+      const optimistic = { ...prevSnapshot.settings } as Record<string, unknown>;
+      for (const [k, v] of Object.entries(patch)) {
+        if (v === null || v === undefined) delete optimistic[k];
+        else optimistic[k] = v;
+      }
+      this.setState({
+        snapshot: { ...prevSnapshot, settings: optimistic as unknown as SnapshotData['settings'] },
+      });
+    }
+    try {
+      const { settings } = await api.patchSettings(patch);
+      this.lastLocalSnapshotAt = Date.now();
+      const latest = this.state.snapshot;
+      if (latest) {
+        this.setState({ snapshot: { ...latest, settings } });
+      } else {
+        await this.refreshSnapshot();
+      }
+    } catch (error) {
+      if (prevSnapshot) this.setState({ snapshot: prevSnapshot });
+      throw error;
+    }
   }
 
   async createTask(payload: {
@@ -607,9 +721,10 @@ export class AutopilotClientStore {
     });
   }
 
-  async saveMemoryMarkdown(path: string, content: string, message?: string) {
-    const saved = await api.saveMemoryFile(path, content, message);
-    await Promise.all([this.refreshMemoryLibrary(), this.refreshSnapshot()]);
+  async saveMemoryMarkdown(path: string, content: string, message?: string, createOnly = false) {
+    const saved = await api.saveMemoryFile(path, content, message, createOnly);
+    const keepGit = this.state.memoryLibrary.gitHistory.length > 0;
+    await Promise.all([this.refreshMemoryLibrary(keepGit), this.refreshSnapshot()]);
     return saved;
   }
 
@@ -618,7 +733,8 @@ export class AutopilotClientStore {
     overrides?: { target?: string; section?: string; action?: MemoryProposalAction; content?: string },
   ) {
     const res = await api.approveMemoryProposal(id, overrides);
-    await Promise.all([this.refreshMemoryLibrary(), this.refreshSnapshot()]);
+    const keepGit = this.state.memoryLibrary.gitHistory.length > 0;
+    await Promise.all([this.refreshMemoryLibrary(keepGit), this.refreshSnapshot()]);
     return res;
   }
 
@@ -660,9 +776,16 @@ export class AutopilotClientStore {
 
   /* --------------------------- Schedule Actions --------------------------- */
 
+  private async refreshScheduleViews(): Promise<void> {
+    await Promise.all([
+      this.refreshSnapshot(),
+      ...(this.schedulesLoaded ? [this.refreshSchedules()] : []),
+    ]);
+  }
+
   async createSchedule(payload: Record<string, unknown>): Promise<void> {
     await api.createSchedule(payload);
-    await this.refreshSchedules();
+    await this.refreshScheduleViews();
   }
 
   async toggleScheduleActive(id: string, active: boolean, expectedUpdatedAt?: string): Promise<void> {
@@ -670,17 +793,37 @@ export class AutopilotClientStore {
       patch: { active },
       ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
     });
-    await this.refreshSchedules();
+    await this.refreshScheduleViews();
+  }
+
+  async updateSchedule(id: string, payload: Record<string, unknown>): Promise<void> {
+    await api.updateSchedule(id, payload);
+    await this.refreshScheduleViews();
   }
 
   async deleteSchedule(id: string, expectedUpdatedAt?: string): Promise<void> {
     await api.deleteSchedule(id, expectedUpdatedAt);
-    await this.refreshSchedules();
+    if (this.state.selectedScheduleId === id) {
+      this.setState({ selectedScheduleId: null });
+    }
+    await this.refreshScheduleViews();
+  }
+
+  async deleteInactiveSchedules(): Promise<void> {
+    await api.deleteInactiveSchedules();
+    await this.refreshScheduleViews();
   }
 
   async runScheduleNow(id: string): Promise<void> {
     await api.runSchedule(id);
-    await this.refreshSchedules();
+    await this.refreshScheduleViews();
+  }
+
+  async adoptSchedule(id: string): Promise<TaskView> {
+    const { task } = await api.adoptSchedule(id);
+    await this.refreshScheduleViews();
+    this.setState({ selectedScheduleId: null, selectedTaskId: task.id });
+    return task;
   }
 }
 

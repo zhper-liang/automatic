@@ -1,11 +1,18 @@
+import { appendSessionTurnsDelta, type JournalSource, type SessionTurn } from './session-journal.ts';
+import { migrateLegacyV03Memory } from './legacy-memory.ts';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
-import { basename, join, relative, resolve, sep } from 'node:path';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, renameSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteFile, FileMemoCache, withFileLock } from './filememo.ts';
 
 const execFileAsync = promisify(execFile);
+function isGitMissing(error: unknown): boolean {
+  const failure = error as NodeJS.ErrnoException;
+  return failure?.code === 'ENOENT' && failure.path === 'git';
+}
+
 const GIT_READ_FLAGS = ['--no-optional-locks', '-c', 'core.fsmonitor=false'] as const;
 const GIT_WRITE_FLAGS = ['-c', 'core.fsmonitor=false', '-c', 'commit.gpgsign=false'] as const;
 const GIT_TIMEOUT_MS = 5_000;
@@ -74,7 +81,6 @@ import type {
   MemoryGitCommit,
   MemoryProposalAction,
   MemoryProposalCard,
-  MemorySearchHit,
   RuntimeWriteMode,
   TaskView,
 } from './types.ts';
@@ -100,6 +106,37 @@ const DEFAULT_DISPATCH_STATE_MD = `# 总管跨区调度状态 (Dispatch State)
 
 - 当前无跨工作区待协调事项。
 `;
+
+const DEFAULT_RULES_TEMPLATE_MD = `<!-- autopilot:template -->
+# 项目工程铁律与长期规则 (Rules)
+
+## 架构边界与约束
+- （待 AI 协作沉淀或手动补充）
+
+## 常见踩坑与规避方案
+- （待 AI 协作沉淀或手动补充）
+`;
+
+export const TEMPLATE_MARKER = '<!-- autopilot:template -->';
+
+export function isTemplatePlaceholder(content?: string): boolean {
+  if (!content || !content.trim()) return true;
+  return content.includes(TEMPLATE_MARKER);
+}
+
+export function stripTemplateMarker(content: string): string {
+  return content
+    .replace(/^\s*<!--\s*autopilot:template\s*-->\s*\r?\n?/gm, '')
+    .replace(/^-\s*（待 AI 协作沉淀或手动补充）\s*\r?\n?/gm, '');
+}
+
+function loadBundledTemplate(filename: string, fallback: string): string {
+  try {
+    return readFileSync(new URL(`../skills/autopilot-memory/templates/${filename}`, import.meta.url), 'utf8');
+  } catch {
+    return fallback;
+  }
+}
 
 const DEFAULT_GITIGNORE = `# High-frequency runtime memory & sidecar inbox stay out of long_term Git history
 runtime/
@@ -171,11 +208,14 @@ function parseSimpleFrontmatter(raw: string): { meta: Record<string, string>; bo
   if (!match) return { meta: {}, body: raw };
   const meta: Record<string, string> = {};
   for (const line of match[1]!.split(/\r?\n/)) {
-    const cleaned = line.replace(/\s+#.*$/, '').trim();
+    const cleaned = line.trim();
     const idx = cleaned.indexOf(':');
     if (idx <= 0) continue;
     const key = cleaned.slice(0, idx).trim();
-    const val = cleaned.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+    const value = cleaned.slice(idx + 1).trim();
+    const val = /^"(?:[^"\\]|\\["\\/bfnrt]|\\u[0-9a-f]{4})*"$/i.test(value)
+      ? JSON.parse(value) as string
+      : value.replace(/\s+#.*$/, '').replace(/^["']|["']$/g, '');
     if (key) meta[key] = val;
   }
   return { meta, body: match[2] ?? '' };
@@ -193,6 +233,7 @@ function parseProposalCard(raw: string, relPath: string, fallbackId: string, cre
 
   return {
     candidateId: meta.candidate_id || fallbackId,
+    ...(meta.suggested_project ? { suggestedProject: decodeURIComponent(meta.suggested_project) } : {}),
     sourceSession: meta.source_session || 'autopilot',
     suggestedTarget: meta.suggested_target || 'long_term/global/user_profile.md',
     ...(meta.suggested_section ? { suggestedSection: meta.suggested_section } : {}),
@@ -209,9 +250,10 @@ function serializeProposalCard(card: MemoryProposalCard): string {
   const headerLines = [
     '---',
     `candidate_id: ${card.candidateId}`,
-    `source_session: ${card.sourceSession}`,
-    `suggested_target: ${card.suggestedTarget}`,
-    ...(card.suggestedSection ? [`suggested_section: "${card.suggestedSection.replace(/"/g, '\\"')}"`] : []),
+    `source_session: ${JSON.stringify(card.sourceSession)}`,
+    ...(card.suggestedProject ? [`suggested_project: ${encodeURIComponent(card.suggestedProject)}`] : []),
+    `suggested_target: ${JSON.stringify(card.suggestedTarget)}`,
+    ...(card.suggestedSection ? [`suggested_section: ${JSON.stringify(card.suggestedSection)}`] : []),
     `action: ${card.action}`,
     `status: ${card.status}`,
     `created_at: ${card.createdAt}`,
@@ -327,7 +369,7 @@ function applySectionEdit(
     const escaped = section.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const regex = new RegExp(`(^|\\r?\\n)(${escaped}\\r?\\n)([\\s\\S]*?)(?=\\r?\\n#{1,6}\\s+|$)`);
     if (regex.test(existing)) {
-      return existing.replace(regex, `$1$2\n${trimmedContent}\n`);
+      return existing.replace(regex, (_m, lead, head) => `${lead}${head}\n${trimmedContent}\n`);
     }
     return `${existing.trimEnd()}\n\n${section.trim()}\n\n${trimmedContent}\n`;
   }
@@ -364,6 +406,7 @@ export class DualMemoryStore {
   readonly pendingDir: string;
   readonly archivedDir: string;
   readonly cache: FileMemoCache;
+  private auditCache?: { value: LongTermAuditResult; expiresAt: number };
 
   constructor(stateDir: string, cache = new FileMemoCache()) {
     this.stateDir = resolve(stateDir);
@@ -409,12 +452,22 @@ export class DualMemoryStore {
 
     const dispatchState = join(this.runtimeOrchestratorDir, 'dispatch_state.md');
     if (!existsSync(dispatchState)) {
-      atomicWriteFile(dispatchState, DEFAULT_DISPATCH_STATE_MD, this.cache);
+      atomicWriteFile(dispatchState, loadBundledTemplate('dispatch_state.md', DEFAULT_DISPATCH_STATE_MD), this.cache);
     }
 
-    if (seeded.length) {
-      this.commitLongTerm('memory(init): initialize long_term global templates', seeded);
+    try {
+      if (seeded.length) {
+        this.commitLongTerm('memory(init): initialize long_term global templates', seeded);
+      }
+      this.migrateLegacyV03Memory();
+    } catch (error) {
+      if (!isGitMissing(error)) throw error;
+      // The templates are usable. Retry any unfinished migration on the next startup.
     }
+  }
+
+  migrateLegacyV03Memory(): void {
+    migrateLegacyV03Memory(this);
   }
 
   /* --------------------------- Safe Path Guard ---------------------------- */
@@ -424,8 +477,8 @@ export class DualMemoryStore {
     absPath: string;
     track: 'long_term' | 'runtime';
   } {
-    const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
-    if (!clean || clean.includes('\0') || clean.includes('..') || !clean.endsWith('.md')) {
+    const clean = relPath.replace(/\\/g, '/').trim();
+    if (!clean || /[\x00-\x1f]/.test(clean) || clean.split('/').some(part => !part || part.startsWith('.') || part.includes(':')) || !clean.endsWith('.md')) {
       throw new Error(`Invalid markdown memory path: ${relPath}`);
     }
     const track = clean.startsWith('long_term/')
@@ -440,6 +493,11 @@ export class DualMemoryStore {
     const rootDir = track === 'long_term' ? this.longTermDir : this.runtimeDir;
     if (!absPath.startsWith(`${rootDir}${sep}`)) {
       throw new Error(`Path escapes memory root: ${relPath}`);
+    }
+    let ancestor = absPath;
+    while (ancestor !== this.stateDir) {
+      if (lstatSync(ancestor, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`Symlink in memory path: ${relPath}`);
+      ancestor = dirname(ancestor);
     }
     return { relPath: clean, absPath, track };
   }
@@ -458,206 +516,126 @@ export class DualMemoryStore {
       return { committed: false, reason: 'nothing-to-commit' };
     }
     const pathspec = normalizedPaths ? ['--', ...normalizedPaths] : [];
-    try {
-      if (!existsSync(join(this.longTermDir, '.git'))) {
-        execFileSync('git', [...GIT_WRITE_FLAGS, 'init', '-q'], {
-          cwd: this.longTermDir,
-          env: gitEnv,
-          stdio: 'pipe',
-          timeout: GIT_TIMEOUT_MS,
-        });
-      }
-      execFileSync('git', [...GIT_WRITE_FLAGS, 'add', '-A', ...pathspec], {
+    if (!existsSync(join(this.longTermDir, '.git'))) {
+      execFileSync('git', [...GIT_WRITE_FLAGS, 'init', '-q'], {
         cwd: this.longTermDir,
         env: gitEnv,
         stdio: 'pipe',
         timeout: GIT_TIMEOUT_MS,
       });
-      const status = execFileSync('git', [...GIT_READ_FLAGS, 'status', '--porcelain', ...pathspec], {
-        cwd: this.longTermDir,
-        env: gitEnv,
-        encoding: 'utf8',
-        timeout: GIT_TIMEOUT_MS,
-      }).trim();
-      if (!status) {
-        return { committed: false, reason: 'nothing-to-commit' };
-      }
-      execFileSync(
-        'git',
-        [
-          ...GIT_WRITE_FLAGS,
-          '-c',
-          'user.name=dsh-autopilot',
-          '-c',
-          'user.email=autopilot@local',
-          'commit',
-          '-q',
-          '-m',
-          message,
-          ...pathspec,
-        ],
-        { cwd: this.longTermDir, env: gitEnv, stdio: 'pipe', timeout: GIT_TIMEOUT_MS },
-      );
-      const hash = execFileSync('git', [...GIT_READ_FLAGS, 'rev-parse', '--short', 'HEAD'], {
-        cwd: this.longTermDir,
-        env: gitEnv,
-        encoding: 'utf8',
-        timeout: GIT_TIMEOUT_MS,
-      }).trim();
-      return { committed: true, hash };
-    } catch (error) {
-      return {
-        committed: false,
-        reason: error instanceof Error ? error.message : String(error),
-      };
     }
+    execFileSync('git', [...GIT_WRITE_FLAGS, 'add', '-A', ...pathspec], {
+      cwd: this.longTermDir,
+      env: gitEnv,
+      stdio: 'pipe',
+      timeout: GIT_TIMEOUT_MS,
+    });
+    const status = execFileSync('git', [...GIT_READ_FLAGS, 'status', '--porcelain', ...pathspec], {
+      cwd: this.longTermDir,
+      env: gitEnv,
+      encoding: 'utf8',
+      timeout: GIT_TIMEOUT_MS,
+    }).trim();
+    if (!status) {
+      return { committed: false, reason: 'nothing-to-commit' };
+    }
+    execFileSync(
+      'git',
+      [
+        ...GIT_WRITE_FLAGS,
+        '-c',
+        'user.name=dsh-autopilot',
+        '-c',
+        'user.email=autopilot@local',
+        'commit',
+        '-q',
+        '-m',
+        message,
+        ...pathspec,
+      ],
+      { cwd: this.longTermDir, env: gitEnv, stdio: 'pipe', timeout: GIT_TIMEOUT_MS },
+    );
+    const hash = execFileSync('git', [...GIT_READ_FLAGS, 'rev-parse', '--short', 'HEAD'], {
+      cwd: this.longTermDir,
+      env: gitEnv,
+      encoding: 'utf8',
+      timeout: GIT_TIMEOUT_MS,
+    }).trim();
+    this.auditCache = undefined;
+    return { committed: true, hash };
   }
 
   listGitHistory(limit = 20): MemoryGitCommit[] {
     if (!existsSync(join(this.longTermDir, '.git'))) return [];
-    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1' };
-    try {
-      const out = execFileSync(
-        'git',
-        [...GIT_READ_FLAGS, 'log', '-n', String(Math.max(1, Math.min(50, limit))), '--format=%h\t%aI\t%s'],
-        { cwd: this.longTermDir, env: gitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_TIMEOUT_MS },
-      );
-      return parseGitLogOutput(out);
-    } catch {
-      return [];
-    }
+    return parseGitLogOutput(this.git(['log', '--all', '-n', String(Math.max(1, Math.min(50, limit))), '--format=%h\t%aI\t%s']));
   }
 
-  /** Non-blocking async variant for HTTP routes so Git subprocesses never stall DSH's event loop. */
+  private async gitRead(args: string[]): Promise<string> {
+    const { stdout } = await execFileAsync('git', [...GIT_READ_FLAGS, ...args], {
+      cwd: this.longTermDir, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
+    });
+    return stdout;
+  }
+
   async listGitHistoryAsync(limit = 20): Promise<MemoryGitCommit[]> {
     if (!existsSync(join(this.longTermDir, '.git'))) return [];
-    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1' };
-    try {
-      const { stdout } = await execFileAsync(
-        'git',
-        [...GIT_READ_FLAGS, 'log', '-n', String(Math.max(1, Math.min(50, limit))), '--format=%h\t%aI\t%s'],
-        { cwd: this.longTermDir, env: gitEnv, encoding: 'utf8', timeout: GIT_TIMEOUT_MS },
-      );
-      return parseGitLogOutput(stdout);
-    } catch {
-      return [];
-    }
+    return parseGitLogOutput(await this.gitRead(['log', '--all', '-n', String(Math.max(1, Math.min(50, limit))), '--format=%h\t%aI\t%s']));
   }
 
-  /**
-   * Host-side defense-in-depth audit: detects any direct/unapproved edits or untracked files
-   * inside `long_term/` that bypassed the approval & Git commit workflow.
-   */
   auditLongTermDirtyState(nowIso = new Date().toISOString()): LongTermAuditResult {
-    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1' };
-    if (!existsSync(join(this.longTermDir, '.git'))) {
-      return { clean: true, dirtyFiles: [], checkedAt: nowIso };
-    }
-    try {
-      const rawStatus = execFileSync('git', [...GIT_READ_FLAGS, 'status', '--porcelain', '-uall'], {
-        cwd: this.longTermDir,
-        env: gitEnv,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: GIT_TIMEOUT_MS,
-      });
-
-      const dirtyFiles = parseGitStatusOutput(rawStatus);
-      if (!dirtyFiles.length) {
-        return { clean: true, dirtyFiles: [], checkedAt: nowIso };
-      }
-
-      let diffPreview = '';
-      try {
-        diffPreview = execFileSync('git', [...GIT_READ_FLAGS, 'diff', 'HEAD', '--no-color'], {
-          cwd: this.longTermDir,
-          env: gitEnv,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: GIT_TIMEOUT_MS,
-        });
-      } catch {
-        // Unborn HEAD (no commits yet): combine staged and unstaged diffs.
-        try {
-          const cached = execFileSync('git', [...GIT_READ_FLAGS, 'diff', '--cached', '--no-color'], {
-            cwd: this.longTermDir,
-            env: gitEnv,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe'],
-            timeout: GIT_TIMEOUT_MS,
-          }).trim();
-          const unstaged = execFileSync('git', [...GIT_READ_FLAGS, 'diff', '--no-color'], {
-            cwd: this.longTermDir,
-            env: gitEnv,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe'],
-            timeout: GIT_TIMEOUT_MS,
-          }).trim();
-          diffPreview = [cached, unstaged].filter(Boolean).join('\n');
-        } catch {
-          diffPreview = '';
-        }
-      }
-
-      return buildAuditResult(dirtyFiles, diffPreview, nowIso);
-    } catch {
-      return { clean: true, dirtyFiles: [], checkedAt: nowIso };
-    }
+    if (!existsSync(join(this.longTermDir, '.git'))) return buildAuditResult([], '', nowIso);
+    const files = parseGitStatusOutput(this.git(['status', '--porcelain', '-uall']));
+    const diff = files.length ? [this.git(['diff', '--cached', '--no-color']), this.git(['diff', '--no-color'])].join('\n') : '';
+    return buildAuditResult(files, diff, nowIso);
   }
 
-  /** Non-blocking async variant for HTTP routes so Git audit never freezes DSH's main thread. */
-  async auditLongTermDirtyStateAsync(nowIso = new Date().toISOString()): Promise<LongTermAuditResult> {
-    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1' };
-    if (!existsSync(join(this.longTermDir, '.git'))) {
-      return { clean: true, dirtyFiles: [], checkedAt: nowIso };
+  async auditLongTermDirtyStateAsync(nowIso = new Date().toISOString(), options?: { force?: boolean }): Promise<LongTermAuditResult> {
+    if (!existsSync(join(this.longTermDir, '.git'))) return buildAuditResult([], '', nowIso);
+    const nowMs = Date.now();
+    if (!options?.force && this.auditCache && nowMs < this.auditCache.expiresAt) {
+      return this.auditCache.value;
     }
-    try {
-      const { stdout: rawStatus } = await execFileAsync('git', [...GIT_READ_FLAGS, 'status', '--porcelain', '-uall'], {
+    const files = parseGitStatusOutput(await this.gitRead(['status', '--porcelain', '-uall']));
+    const diffs = files.length ? await Promise.all([
+      this.gitRead(['diff', '--cached', '--no-color']), this.gitRead(['diff', '--no-color']),
+    ]) : [];
+    const result = buildAuditResult(files, diffs.join('\n'), nowIso);
+    this.auditCache = { value: result, expiresAt: Date.now() + 3_000 };
+    return result;
+  }
+
+  commitLegacyMigration(paths: string[]): void {
+    const message = 'memory(migrate): import v0.3 memory';
+    if (this.commitLongTerm(message, paths).committed) return;
+    const gitEnv = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_LITERAL_PATHSPECS: '1',
+    };
+    if (!existsSync(join(this.longTermDir, '.git'))) {
+      execFileSync('git', [...GIT_WRITE_FLAGS, 'init', '-q'], {
         cwd: this.longTermDir,
         env: gitEnv,
-        encoding: 'utf8',
+        stdio: 'pipe',
         timeout: GIT_TIMEOUT_MS,
       });
-      const dirtyFiles = parseGitStatusOutput(rawStatus);
-      if (!dirtyFiles.length) {
-        return { clean: true, dirtyFiles: [], checkedAt: nowIso };
-      }
-
-      let diffPreview = '';
-      try {
-        const { stdout } = await execFileAsync('git', [...GIT_READ_FLAGS, 'diff', 'HEAD', '--no-color'], {
-          cwd: this.longTermDir,
-          env: gitEnv,
-          encoding: 'utf8',
-          timeout: GIT_TIMEOUT_MS,
-        });
-        diffPreview = stdout;
-      } catch {
-        try {
-          const [cached, unstaged] = await Promise.all([
-            execFileAsync('git', [...GIT_READ_FLAGS, 'diff', '--cached', '--no-color'], {
-              cwd: this.longTermDir,
-              env: gitEnv,
-              encoding: 'utf8',
-              timeout: GIT_TIMEOUT_MS,
-            }),
-            execFileAsync('git', [...GIT_READ_FLAGS, 'diff', '--no-color'], {
-              cwd: this.longTermDir,
-              env: gitEnv,
-              encoding: 'utf8',
-              timeout: GIT_TIMEOUT_MS,
-            }),
-          ]);
-          diffPreview = [cached.stdout.trim(), unstaged.stdout.trim()].filter(Boolean).join('\n');
-        } catch {
-          diffPreview = '';
-        }
-      }
-
-      return buildAuditResult(dirtyFiles, diffPreview, nowIso);
-    } catch {
-      return { clean: true, dirtyFiles: [], checkedAt: nowIso };
     }
+    let hasHead = true;
+    try {
+      execFileSync('git', [...GIT_READ_FLAGS, 'rev-parse', '--verify', 'HEAD'], {
+        cwd: this.longTermDir,
+        env: gitEnv,
+        stdio: 'pipe',
+        timeout: GIT_TIMEOUT_MS,
+      });
+    } catch {
+      hasHead = false;
+    }
+    // A candidates-only migration changes the inbox, outside Git. Record it once, even across a restart.
+    if (hasHead && this.git(['log', '--all', '-1', '--fixed-strings', '--grep=' + message, '--format=%H']).trim()) return;
+    this.git(['-c', 'user.name=dsh-autopilot', '-c', 'user.email=autopilot@local',
+      'commit', '--allow-empty', '--only', '-qm', message]);
   }
 
   /** Reverts all uncommitted / untracked unauthorized modifications inside `long_term/`. */
@@ -698,6 +676,7 @@ export class DualMemoryStore {
         });
       }
       this.cache.invalidate();
+      this.auditCache = undefined;
     }
     return this.auditLongTermDirtyState(nowIso);
   }
@@ -709,6 +688,7 @@ export class DualMemoryStore {
   ): { committed: boolean; commitHash?: string; audit: LongTermAuditResult } {
     const res = this.commitLongTerm(message?.trim() || 'memory(audit): acknowledge external long_term edit');
     this.cache.invalidate();
+    this.auditCache = undefined;
     return {
       committed: res.committed,
       ...(res.hash ? { commitHash: res.hash } : {}),
@@ -739,15 +719,8 @@ export class DualMemoryStore {
           if (dir === this.longTermGlobalDir && name !== 'user_profile.md') continue;
         }
         const abs = join(dir, name);
-        let isDirectory = entry.isDirectory();
-        if (entry.isSymbolicLink()) {
-          try {
-            isDirectory = statSync(abs).isDirectory();
-          } catch {
-            continue;
-          }
-        }
-        if (isDirectory) walk(abs);
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) walk(abs);
         else if (name.endsWith('.md')) visit(abs);
       }
     };
@@ -822,19 +795,21 @@ export class DualMemoryStore {
     commitMessage?: string,
   ): { relPath: string; absPath: string; updatedAt: string; committed?: boolean; commitHash?: string } {
     const resolved = this.resolveAllowedMarkdownPath(relPath);
+    const nextContent = resolved.track === 'long_term' ? stripTemplateMarker(content) : content;
     if (resolved.relPath.endsWith('/board.md')) {
-      const check = validateBoardFrontmatter(content);
+      const check = validateBoardFrontmatter(nextContent);
       if (!check.valid) throw new Error(check.error);
       withFileLock(`${resolved.absPath}.lock`, () => {
-        atomicWriteFile(resolved.absPath, content, this.cache);
+        atomicWriteFile(resolved.absPath, nextContent, this.cache);
       });
     } else {
-      atomicWriteFile(resolved.absPath, content, this.cache);
+      atomicWriteFile(resolved.absPath, nextContent, this.cache);
     }
 
     let committed: boolean | undefined;
     let commitHash: string | undefined;
     if (resolved.track === 'long_term') {
+      this.auditCache = undefined;
       const res = this.commitLongTerm(commitMessage?.trim() || `memory(edit): update ${resolved.relPath}`, [
         toPosixPath(relative(this.longTermDir, resolved.absPath)),
       ]);
@@ -853,6 +828,90 @@ export class DualMemoryStore {
   }
 
   /* ------------------------ Workspace Board & Logs ------------------------ */
+
+  private mutableFile(relPath: string) {
+    const file = this.resolveAllowedMarkdownPath(relPath);
+    const protectedFiles = ['long_term/global/persona.md', 'long_term/global/user_profile.md',
+      'long_term/global/proactive_policy.md', 'runtime/orchestrator/dispatch_state.md'];
+    if (protectedFiles.includes(file.relPath)) throw new Error(`Protected memory file: ${file.relPath}`);
+    return file;
+  }
+
+  deleteMarkdownFile(relPath: string): { relPath: string } {
+    const file = this.mutableFile(relPath);
+    const previous = readFileSync(file.absPath, 'utf8');
+    const path = relative(this.longTermDir, file.absPath);
+    const tracked = file.track === 'long_term' && Boolean(this.git(['ls-files', '--', path]));
+    unlinkSync(file.absPath);
+    this.cache.invalidate(file.absPath);
+    if (file.track === 'long_term') this.auditCache = undefined;
+    if (tracked) {
+      try {
+        this.commitLongTerm(`memory(delete): ${file.relPath}`, [path]);
+      } catch (error) {
+        atomicWriteFile(file.absPath, previous, this.cache);
+        throw error;
+      }
+    }
+    return { relPath: file.relPath };
+  }
+
+  renameMarkdownFile(from: string, to: string): { relPath: string } {
+    const oldFile = this.mutableFile(from);
+    const newFile = this.mutableFile(to);
+    if (oldFile.track !== newFile.track) throw new Error('Renamed file must stay on its original track');
+    if (existsSync(newFile.absPath)) throw new Error(`Destination already exists: ${to}`);
+    if (newFile.relPath.endsWith('/board.md')) {
+      const validation = validateBoardFrontmatter(readFileSync(oldFile.absPath, 'utf8'));
+      if (!validation.valid) throw new Error(validation.error);
+    }
+    mkdirSync(dirname(newFile.absPath), { recursive: true });
+    const oldPath = relative(this.longTermDir, oldFile.absPath);
+    const tracked = oldFile.track === 'long_term' && Boolean(this.git(['ls-files', '--', oldPath]));
+    renameSync(oldFile.absPath, newFile.absPath);
+    this.cache.invalidate(oldFile.absPath);
+    this.cache.invalidate(newFile.absPath);
+    if (oldFile.track === 'long_term') {
+      this.auditCache = undefined;
+      const newPath = relative(this.longTermDir, newFile.absPath);
+      try {
+        this.commitLongTerm(`memory(rename): ${from} -> ${to}`, tracked ? [oldPath, newPath] : [newPath]);
+      } catch (error) {
+        renameSync(newFile.absPath, oldFile.absPath);
+        throw error;
+      }
+    }
+    return { relPath: newFile.relPath };
+  }
+
+  private git(args: string[]): string {
+    return execFileSync('git', [...GIT_READ_FLAGS, '-c', 'commit.gpgsign=false', '--literal-pathspecs', ...args], {
+      cwd: this.longTermDir, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  }
+
+  private resolveCommit(hash: string): string {
+    if (!/^[0-9a-f]{4,40}$/i.test(hash)) throw new Error(`Invalid commit hash: ${hash}`);
+    return this.git(['rev-parse', '--verify', hash + '^{commit}']).trim();
+  }
+
+  getGitCommitDiff(hash: string): string {
+    return this.git(['show', '--format=fuller', '--no-ext-diff', '--no-color', this.resolveCommit(hash), '--']);
+  }
+
+  revertLongTermToCommit(hash: string, relPath?: string): { committed: boolean; hash?: string } {
+    const commit = this.resolveCommit(hash);
+    const path = relPath === undefined ? '.' : relative(this.longTermDir,
+      this.resolveAllowedMarkdownPath(relPath, ['long_term']).absPath);
+    // restore uses no-overlay semantics so files introduced after the chosen revision disappear.
+    this.git(['restore', '--source=' + commit, '--worktree', '--', path]);
+    this.cache.invalidate();
+    const tracked = this.git(['ls-files', '-z', '--', path]).split('\0').filter(Boolean);
+    const restored = this.git(['ls-tree', '-rz', '--name-only', commit, '--', path]).split('\0').filter(Boolean);
+    return this.commitLongTerm(`memory(revert): restore ${relPath || 'long_term'} to ${hash}`,
+      [...new Set([...tracked, ...restored])]);
+  }
 
   writeWorkspaceBoard(wsKey: string, meta: BoardMetadata, body: string): string {
     const relPath = `runtime/workspaces/${wsKey}/board.md`;
@@ -875,32 +934,150 @@ export class DualMemoryStore {
    * Refreshes ONLY the mechanical YAML header of an existing `board.md` from `tasks.json`,
    * preserving Agent narrative sections verbatim. Returns true only if bytes actually changed.
    */
-  syncWorkspaceBoardHeader(wsKey: string, projectedMeta: BoardMetadata): boolean {
-    const abs = join(this.runtimeWorkspacesDir, wsKey, 'board.md');
-    const existing = this.cache.readText(abs);
-    if (existing === undefined) return false;
-    const { body } = parseSimpleFrontmatter(existing);
-    const next = renderBoardDocument(projectedMeta, body);
-    if (next === existing) return false;
-    this.writeMarkdownFile(`runtime/workspaces/${wsKey}/board.md`, next);
-    return true;
+  ensureWorkspaceBoard(wsKey: string, projectedMeta: BoardMetadata): boolean {
+    const path = this.resolveAllowedMarkdownPath(`runtime/workspaces/${wsKey}/board.md`).absPath;
+    return withFileLock(path + '.lock', () => {
+      const existing = this.cache.readText(path);
+      const header = renderBoardDocument(projectedMeta, '').trimEnd() + '\n';
+      const next = existing === undefined
+        ? header + '\n' + readFileSync(new URL('../skills/autopilot-memory/templates/board.md', import.meta.url), 'utf8')
+        : header + existing.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+      if (next === existing) return false;
+      atomicWriteFile(path, next, this.cache);
+      return true;
+    });
   }
 
-  getWorkspaceProfileStatus(wsKey: string): { hasProfile: boolean; relPath: string; updatedAt?: string } {
+  getWorkspaceProfileStatus(wsKey: string): { hasProfile: boolean; hasTemplate: boolean; relPath: string; updatedAt?: string } {
     const relPath = `long_term/workspaces/${wsKey}/profile.md`;
     const abs = join(this.longTermWorkspacesDir, wsKey, 'profile.md');
-    if (!existsSync(abs)) return { hasProfile: false, relPath };
+    if (!existsSync(abs)) return { hasProfile: false, hasTemplate: false, relPath };
     try {
       const st = statSync(abs);
       const content = this.cache.readText(abs)?.trim() ?? '';
+      const isPlaceholder = isTemplatePlaceholder(content);
+      const hasProfile = content.length > 0 && !isPlaceholder;
       return {
-        hasProfile: content.length > 0,
+        hasProfile,
+        hasTemplate: content.length > 0 && isPlaceholder,
         relPath,
-        ...(content.length > 0 ? { updatedAt: st.mtime.toISOString() } : {}),
+        ...(hasProfile ? { updatedAt: st.mtime.toISOString() } : {}),
       };
     } catch {
-      return { hasProfile: false, relPath };
+      return { hasProfile: false, hasTemplate: false, relPath };
     }
+  }
+
+  getWorkspaceScaffoldStatus(wsKey: string): {
+    boardReady: boolean;
+    scratchpadReady: boolean;
+    rulesReady: boolean;
+    rulesFilled: boolean;
+    profileFileReady: boolean;
+    profileFilled: boolean;
+  } {
+    const boardAbs = join(this.runtimeWorkspacesDir, wsKey, 'board.md');
+    const scratchpadAbs = join(this.runtimeWorkspacesDir, wsKey, 'scratchpad.md');
+    const rulesAbs = join(this.longTermWorkspacesDir, wsKey, 'rules.md');
+    const profileAbs = join(this.longTermWorkspacesDir, wsKey, 'profile.md');
+    const rulesText = this.cache.readText(rulesAbs);
+    const profileText = this.cache.readText(profileAbs);
+    return {
+      boardReady: existsSync(boardAbs),
+      scratchpadReady: existsSync(scratchpadAbs),
+      rulesReady: existsSync(rulesAbs),
+      rulesFilled: Boolean(rulesText && !isTemplatePlaceholder(rulesText)),
+      profileFileReady: existsSync(profileAbs),
+      profileFilled: Boolean(profileText && !isTemplatePlaceholder(profileText)),
+    };
+  }
+
+  /**
+   * Zero-token idempotent scaffold: ensures all 4 global memory files and all 4 per-workspace
+   * template files (`profile.md`, `rules.md`, `board.md`, `scratchpad.md`) exist without overwriting
+   * existing content, batching newly created `long_term/` files into one single Git commit.
+   */
+  ensureWorkspaceScaffold(workspaces: ReadonlyArray<{ wsKey: string; meta: BoardMetadata }>): {
+    createdFiles: string[];
+    committed?: boolean;
+    commitHash?: string;
+  } {
+    const createdFiles: string[] = [];
+    const createdLongTermPaths: string[] = [];
+
+    const globalSeeds: Array<[string, string, boolean]> = [
+      [join(this.longTermGlobalDir, 'persona.md'), DEFAULT_PERSONA_MD, true],
+      [join(this.longTermGlobalDir, 'user_profile.md'), DEFAULT_USER_PROFILE_MD, true],
+      [join(this.longTermGlobalDir, 'proactive_policy.md'), DEFAULT_PROACTIVE_POLICY_MD, true],
+      [join(this.runtimeOrchestratorDir, 'dispatch_state.md'), loadBundledTemplate('dispatch_state.md', DEFAULT_DISPATCH_STATE_MD), false],
+    ];
+    for (const [abs, content, isLongTerm] of globalSeeds) {
+      if (!existsSync(abs)) {
+        atomicWriteFile(abs, content, this.cache);
+        createdFiles.push(toPosixPath(relative(this.stateDir, abs)));
+        if (isLongTerm) createdLongTermPaths.push(toPosixPath(relative(this.longTermDir, abs)));
+      }
+    }
+
+    const profileTplBody = loadBundledTemplate('profile.md', '## 项目定位\n- （待 AI 填充）\n');
+    const profileTpl = profileTplBody.includes(TEMPLATE_MARKER)
+      ? profileTplBody
+      : `${TEMPLATE_MARKER}\n${profileTplBody}`;
+    const rulesTplRaw = loadBundledTemplate('rules.md', DEFAULT_RULES_TEMPLATE_MD);
+    const rulesTpl = rulesTplRaw.includes(TEMPLATE_MARKER)
+      ? rulesTplRaw
+      : `${TEMPLATE_MARKER}\n${rulesTplRaw}`;
+    const scratchpadTpl = loadBundledTemplate('scratchpad.md', '# 工作区调研笔记与排错草稿 (Scratchpad)\n');
+
+    for (const { wsKey, meta } of workspaces) {
+      const boardExisted = existsSync(join(this.runtimeWorkspacesDir, wsKey, 'board.md'));
+      this.ensureWorkspaceBoard(wsKey, meta);
+      if (!boardExisted) createdFiles.push(`runtime/workspaces/${wsKey}/board.md`);
+
+      const scratchpadAbs = join(this.runtimeWorkspacesDir, wsKey, 'scratchpad.md');
+      if (!existsSync(scratchpadAbs)) {
+        atomicWriteFile(scratchpadAbs, scratchpadTpl, this.cache);
+        createdFiles.push(`runtime/workspaces/${wsKey}/scratchpad.md`);
+      }
+
+      const profileAbs = join(this.longTermWorkspacesDir, wsKey, 'profile.md');
+      if (!existsSync(profileAbs)) {
+        atomicWriteFile(profileAbs, profileTpl, this.cache);
+        createdFiles.push(`long_term/workspaces/${wsKey}/profile.md`);
+        createdLongTermPaths.push(`workspaces/${wsKey}/profile.md`);
+      }
+
+      const rulesAbs = join(this.longTermWorkspacesDir, wsKey, 'rules.md');
+      if (!existsSync(rulesAbs)) {
+        atomicWriteFile(rulesAbs, rulesTpl, this.cache);
+        createdFiles.push(`long_term/workspaces/${wsKey}/rules.md`);
+        createdLongTermPaths.push(`workspaces/${wsKey}/rules.md`);
+      }
+    }
+
+    let committed: boolean | undefined;
+    let commitHash: string | undefined;
+    if (createdLongTermPaths.length > 0) {
+      this.auditCache = undefined;
+      try {
+        const res = this.commitLongTerm('memory(init): scaffold workspace templates', createdLongTermPaths);
+        committed = res.committed;
+        commitHash = res.hash;
+      } catch (error) {
+        if (!isGitMissing(error)) throw error;
+        committed = false;
+      }
+    }
+
+    return {
+      createdFiles,
+      ...(committed !== undefined ? { committed } : {}),
+      ...(commitHash ? { commitHash } : {}),
+    };
+  }
+
+  appendSessionTurnsDelta(source: JournalSource, turns: SessionTurn[], timestamp: string): void {
+    appendSessionTurnsDelta(this.runtimeDir, source, turns, timestamp);
   }
 
   appendSessionTurn(
@@ -937,6 +1114,43 @@ export class DualMemoryStore {
 
   /* ------------------------- Proposal Cards (inbox) ----------------------- */
 
+  private proposalPath(dir: string, id: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(`Invalid proposal ID: ${id}`);
+    const path = join(dir, id + '.md');
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Invalid proposal symlink');
+    return path;
+  }
+
+  private moveProposal(from: string, to: string, card: MemoryProposalCard, previous: string): void {
+    if (existsSync(to)) throw new Error(`Proposal already exists: ${card.filePath}`);
+    const updated = serializeProposalCard(card);
+    atomicWriteFile(from, updated, this.cache);
+    try {
+      renameSync(from, to);
+    } catch (error) {
+      atomicWriteFile(from, previous, this.cache);
+      throw error;
+    }
+    this.cache.invalidate(from);
+    this.cache.markWritten(to, updated);
+  }
+
+  annotateProposalProject(card: MemoryProposalCard, cwd: string): void {
+    const dir = card.status === 'pending' ? this.pendingDir : this.archivedDir;
+    atomicWriteFile(this.proposalPath(dir, card.candidateId), serializeProposalCard({ ...card, suggestedProject: cwd }), this.cache);
+  }
+
+  restoreArchivedProposal(candidateId: string): MemoryProposalCard {
+    const path = this.proposalPath(this.archivedDir, candidateId);
+    const raw = readFileSync(path, 'utf8');
+    const dest = this.proposalPath(this.pendingDir, candidateId);
+    if (existsSync(dest)) throw new Error(`Proposal already pending: ${candidateId}`);
+    const card = parseProposalCard(raw, `inbox/pending/${candidateId}.md`, candidateId, statSync(path).mtime.toISOString());
+    card.status = 'pending';
+    this.moveProposal(path, dest, card, raw);
+    return card;
+  }
+
   countPendingProposals(): number {
     if (!existsSync(this.pendingDir)) return 0;
     let count = 0;
@@ -965,6 +1179,7 @@ export class DualMemoryStore {
 
   createProposal(input: {
     candidateId?: string;
+    suggestedProject?: string;
     sourceSession: string;
     suggestedTarget: string;
     suggestedSection?: string;
@@ -974,12 +1189,14 @@ export class DualMemoryStore {
     createdAt?: string;
   }): MemoryProposalCard {
     const candidateId = input.candidateId?.trim() || `cand_${randomUUID().slice(0, 8)}`;
-    const abs = join(this.pendingDir, `${candidateId}.md`);
+    const abs = this.proposalPath(this.pendingDir, candidateId);
+    if (existsSync(abs) || existsSync(this.proposalPath(this.archivedDir, candidateId))) throw new Error(`Proposal ID already exists: ${candidateId}`);
     const rel = toPosixPath(relative(this.stateDir, abs));
     const card: MemoryProposalCard = {
       candidateId,
+      ...(input.suggestedProject ? { suggestedProject: input.suggestedProject } : {}),
       sourceSession: input.sourceSession.trim() || 'autopilot',
-      suggestedTarget: input.suggestedTarget.trim() || 'long_term/global/user_profile.md',
+      suggestedTarget: this.resolveAllowedMarkdownPath(input.suggestedTarget, ['long_term']).relPath,
       ...(input.suggestedSection?.trim() ? { suggestedSection: input.suggestedSection.trim() } : {}),
       action: input.action ?? 'append',
       status: 'pending',
@@ -1001,7 +1218,7 @@ export class DualMemoryStore {
       content?: string;
     },
   ): { card: MemoryProposalCard; target: string; committed?: boolean; commitHash?: string } {
-    const pendingAbs = join(this.pendingDir, `${candidateId}.md`);
+    const pendingAbs = this.proposalPath(this.pendingDir, candidateId);
     const raw = this.cache.readText(pendingAbs);
     if (!raw) throw new Error(`Proposal card not found: ${candidateId}`);
     const st = statSync(pendingAbs);
@@ -1013,26 +1230,31 @@ export class DualMemoryStore {
     const section = overrides?.section !== undefined ? overrides.section : card.suggestedSection;
     const content = overrides?.content?.trim() || card.content;
 
-    const existing = this.cache.readText(resolved.absPath) ?? '';
+    const previous = this.cache.readText(resolved.absPath);
+    const rawExisting = previous ?? '';
+    const existing = isTemplatePlaceholder(rawExisting)
+      ? (action === 'new_file' || resolved.relPath.endsWith('/profile.md') ? '' : stripTemplateMarker(rawExisting))
+      : rawExisting;
     const updated = applySectionEdit(existing, content, action, section);
-    const writeRes = this.writeMarkdownFile(
-      resolved.relPath,
-      updated,
-      `memory(approve): ${candidateId} -> ${resolved.relPath}`,
-    );
+    let writeRes;
+    try {
+      writeRes = this.writeMarkdownFile(resolved.relPath, updated, `memory(approve): ${candidateId} -> ${resolved.relPath}`);
+    } catch (error) {
+      // Undo our write if Git failed, so retrying an append applies it exactly once.
+      if (this.cache.readText(resolved.absPath) === stripTemplateMarker(updated)) {
+        if (previous === undefined) {
+          unlinkSync(resolved.absPath);
+          this.cache.invalidate(resolved.absPath);
+        } else {
+          atomicWriteFile(resolved.absPath, previous, this.cache);
+        }
+      }
+      throw error;
+    }
 
-    const archivedCard: MemoryProposalCard = {
-      ...card,
-      suggestedTarget: resolved.relPath,
-      ...(section ? { suggestedSection: section } : {}),
-      action,
-      content,
-      status: 'approved',
-      filePath: `inbox/archived/${candidateId}.md`,
-    };
-    atomicWriteFile(join(this.archivedDir, `${candidateId}.md`), serializeProposalCard(archivedCard), this.cache);
-    unlinkSync(pendingAbs);
-    this.cache.invalidate(pendingAbs);
+    const archivedCard = this.archiveProposal(candidateId, 'approved', {
+      suggestedTarget: resolved.relPath, suggestedSection: section, action, content,
+    });
 
     return {
       card: archivedCard,
@@ -1043,7 +1265,11 @@ export class DualMemoryStore {
   }
 
   rejectProposal(candidateId: string): MemoryProposalCard {
-    const pendingAbs = join(this.pendingDir, `${candidateId}.md`);
+    return this.archiveProposal(candidateId, 'rejected');
+  }
+
+  archiveProposal(candidateId: string, status: 'approved' | 'rejected', overrides: Partial<Pick<MemoryProposalCard, 'content' | 'suggestedTarget' | 'suggestedSection' | 'action'>> = {}): MemoryProposalCard {
+    const pendingAbs = this.proposalPath(this.pendingDir, candidateId);
     const raw = this.cache.readText(pendingAbs);
     if (!raw) throw new Error(`Proposal card not found: ${candidateId}`);
     const st = statSync(pendingAbs);
@@ -1051,12 +1277,10 @@ export class DualMemoryStore {
 
     const archivedCard: MemoryProposalCard = {
       ...card,
-      status: 'rejected',
+      ...overrides, status,
       filePath: `inbox/archived/${candidateId}.md`,
     };
-    atomicWriteFile(join(this.archivedDir, `${candidateId}.md`), serializeProposalCard(archivedCard), this.cache);
-    unlinkSync(pendingAbs);
-    this.cache.invalidate(pendingAbs);
+    this.moveProposal(pendingAbs, this.proposalPath(this.archivedDir, candidateId), archivedCard, raw);
     return archivedCard;
   }
 
@@ -1071,7 +1295,8 @@ export class DualMemoryStore {
   }
 
   readWorkspaceLongTermRules(wsKey: string): string {
-    return (this.cache.readText(join(this.longTermWorkspacesDir, wsKey, 'rules.md')) ?? '').trim();
+    const text = (this.cache.readText(join(this.longTermWorkspacesDir, wsKey, 'rules.md')) ?? '').trim();
+    return isTemplatePlaceholder(text) ? '' : text;
   }
 
   readDispatchState(): string {
@@ -1100,7 +1325,7 @@ export class DualMemoryStore {
     for (const wsId of readdirSync(this.longTermWorkspacesDir).sort()) {
       const abs = join(this.longTermWorkspacesDir, wsId, 'profile.md');
       const content = this.cache.readText(abs)?.trim();
-      if (!content) continue;
+      if (!content || isTemplatePlaceholder(content)) continue;
       out.push({
         relPath: `long_term/workspaces/${wsId}/profile.md`,
         workspaceId: wsId,
@@ -1143,6 +1368,7 @@ export class DualMemoryStore {
     track?: 'long_term' | 'runtime' | 'all';
     workspaceId?: string;
     allowedWorkspaceKey?: string;
+    includeMaster?: boolean;
     updatedWithinDays?: number;
     limit?: number;
     nowMs?: number;
@@ -1158,6 +1384,7 @@ export class DualMemoryStore {
       track, options?.allowedWorkspaceKey || options?.workspaceId, Boolean(options?.allowedWorkspaceKey),
     );
     const scoped = allEntries.filter((entry) => {
+      if (options?.includeMaster === false && entry.relPath === 'long_term/global/persona.md') return false;
       if (track !== 'all' && entry.track !== track) return false;
       if (options?.allowedWorkspaceKey) {
         // Worker isolation: own workspace + global user_profile.md only
@@ -1183,26 +1410,29 @@ export class DualMemoryStore {
       };
     }
 
-    const terms = rawQuery
-      .normalize('NFKC')
-      .toLowerCase()
-      .split(/[\s,，。；;、/]+/)
-      .filter((t) => t.length >= 2);
-    const fallback = rawQuery.normalize('NFKC').toLowerCase();
-    const tokens = terms.length ? terms : [fallback];
+    const phrase = rawQuery.normalize('NFKC').toLowerCase();
+    const tokens = new Set<string>();
+    for (const run of phrase.match(/\p{Script=Han}+|\p{N}+(?:[.,]\p{N}+)*%?|(?:(?!\p{Script=Han})[\p{L}\p{N}_])+/gu) ?? []) {
+      if (/^\p{Script=Han}/u.test(run)) {
+        const chars = [...run];
+        if (chars.length === 1) tokens.add(run);
+        for (let i = 1; i < chars.length; i++) tokens.add(chars[i - 1] + chars[i]);
+      } else tokens.add(run);
+    }
     const limit = Math.max(1, Math.min(30, options?.limit ?? 8));
 
     const hits: MemoryFindHit[] = [];
     for (const entry of scoped) {
       const content = this.cache.readText(entry.absPath) ?? '';
-      const lower = content.toLowerCase();
+      const lower = content.normalize('NFKC').toLowerCase();
       const pathLower = entry.relPath.toLowerCase();
       const titleLower = entry.title.toLowerCase();
       const headingsLower = (entry.headings ?? []).map((h) => h.toLowerCase());
       const tagsLower = (entry.tags ?? []).map((t) => t.toLowerCase());
 
-      let score = 0;
-      let firstIdx = -1;
+      const phraseIndex = lower.indexOf(phrase);
+      let score = phraseIndex >= 0 ? 6 + tokens.size * 2 : 0;
+      let firstIdx = phraseIndex;
       let matchedHeading: string | undefined;
 
       for (const token of tokens) {
@@ -1216,7 +1446,7 @@ export class DualMemoryStore {
         const idx = lower.indexOf(token);
         if (idx >= 0) {
           score += 2;
-          if (firstIdx < 0 || idx < firstIdx) firstIdx = idx;
+          if (phraseIndex < 0 && (firstIdx < 0 || idx < firstIdx)) firstIdx = idx;
         }
       }
 
@@ -1246,48 +1476,5 @@ export class DualMemoryStore {
       totalScanned: scoped.length,
       hits: hits.sort((a, b) => b.score - a.score).slice(0, limit),
     };
-  }
-
-  searchMarkdownFiles(query: string, limit = 8): MemorySearchHit[] {
-    const terms = query
-      .normalize('NFKC')
-      .toLowerCase()
-      .split(/[\s,，。；;、/]+/)
-      .filter((t) => t.length >= 2);
-    const fallback = query.normalize('NFKC').toLowerCase().trim();
-    const tokens = terms.length ? terms : fallback ? [fallback] : [];
-    if (!tokens.length) return [];
-
-    const hits: MemorySearchHit[] = [];
-    for (const entry of this.listMarkdownIndex('long_term')) {
-      const content = this.cache.readText(entry.absPath) ?? '';
-      const lower = content.toLowerCase();
-      const pathLower = entry.relPath.toLowerCase();
-      let score = 0;
-      let firstIdx = -1;
-
-      for (const token of tokens) {
-        if (pathLower.includes(token) || entry.title.toLowerCase().includes(token)) score += 3;
-        const idx = lower.indexOf(token);
-        if (idx >= 0) {
-          score += 2;
-          if (firstIdx < 0 || idx < firstIdx) firstIdx = idx;
-        }
-      }
-
-      if (score > 0) {
-        const start = Math.max(0, firstIdx - 60);
-        const snippet = content.slice(start, start + 300).trim();
-        hits.push({
-          slug: entry.relPath,
-          title: `${entry.title} (${entry.relPath})`,
-          path: entry.relPath,
-          score,
-          snippet,
-          layer: entry.scope === 'workspace' ? 'project' : 'all-projects',
-        });
-      }
-    }
-    return hits.sort((a, b) => b.score - a.score).slice(0, limit);
   }
 }

@@ -1,6 +1,9 @@
 import type {
   AutopilotSettings,
   CatalogData,
+  BootstrapStatus,
+  MemoryContextPreview,
+  MemoryTidyReport,
   HeartbeatResult,
   LongTermAuditResult,
   MemoryCandidate,
@@ -13,6 +16,7 @@ import type {
   MemorySearchHit,
   ModelSelectionSpec,
   ScheduleCatalogItem,
+  ScheduleDeliveryHistoryResult,
   SnapshotData,
   SnoozeAction,
   TaskView,
@@ -36,20 +40,15 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   const text = await res.text();
-  let parsed: unknown = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
-    }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (cause) {
+    throw new Error(res.ok ? `Invalid JSON response from ${path}` : `HTTP ${res.status}: ${text}`, { cause });
   }
-
   if (!res.ok) {
-    const msg =
-      parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
-        ? (parsed as { error: string }).error
-        : `HTTP ${res.status}`;
+    const msg = parsed && typeof parsed === 'object' && 'error' in parsed && typeof parsed.error === 'string'
+      ? parsed.error : `HTTP ${res.status}`;
     throw new Error(msg);
   }
 
@@ -255,7 +254,7 @@ export function demoteFormalMemory(
 
 /* --------------------- Dual-Track Memory & .md Index -------------------- */
 
-export function fetchMemoryFiles(): Promise<{
+export function fetchMemoryFiles(includeGit = false): Promise<{
   files: MemoryFileEntry[];
   proposals: MemoryProposalCard[];
   archivedProposals: MemoryProposalCard[];
@@ -263,7 +262,11 @@ export function fetchMemoryFiles(): Promise<{
   audit?: LongTermAuditResult;
   workspaceProfiles?: WorkspaceProfileStatus[];
 }> {
-  return requestJson('/memory/files');
+  return requestJson(`/memory/files?includeGit=${includeGit ? '1' : '0'}`);
+}
+
+export function fetchMemoryGitHistory(limit = 20): Promise<{ gitHistory: MemoryGitCommit[] }> {
+  return requestJson(`/memory/git/history?limit=${encodeURIComponent(String(limit))}`);
 }
 
 export function revertLongTermDirty(): Promise<{ audit: LongTermAuditResult }> {
@@ -308,6 +311,7 @@ export function saveMemoryFile(
   path: string,
   content: string,
   message?: string,
+  createOnly = false,
 ): Promise<{
   relPath: string;
   absPath: string;
@@ -317,14 +321,54 @@ export function saveMemoryFile(
 }> {
   return requestJson('/memory/file', {
     method: 'PUT',
+    headers: createOnly ? { 'If-None-Match': '*' } : undefined,
     body: JSON.stringify({ path, content, ...(message ? { message } : {}) }),
   });
 }
 
-export function searchMemories(q: string, cwd?: string): Promise<{ hits: MemorySearchHit[] }> {
+export function searchMemories(q: string, track: 'all' | 'long_term' | 'runtime', workspaceId: string): Promise<{ hits: MemorySearchHit[] }> {
   const params = new URLSearchParams({ q });
-  if (cwd) params.set('cwd', cwd);
+  if (track !== 'all') params.set('track', track);
+  if (workspaceId) params.set('workspaceId', workspaceId);
   return requestJson(`/memory/search?${params.toString()}`);
+}
+
+export function deleteMemoryFile(path: string): Promise<{ relPath: string }> {
+  return requestJson(`/memory/file?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+}
+
+export function renameMemoryFile(from: string, to: string): Promise<{ relPath: string }> {
+  return requestJson('/memory/file/rename', { method: 'POST', body: JSON.stringify({ from, to }) });
+}
+
+export function getCommitDiff(hash: string): Promise<{ diff: string }> {
+  return requestJson(`/memory/git/diff?hash=${encodeURIComponent(hash)}`);
+}
+
+export function revertMemoryCommit(hash: string, relPath?: string): Promise<{ committed: boolean; hash?: string }> {
+  return requestJson('/memory/git/revert', { method: 'POST', body: JSON.stringify({ hash, relPath }) });
+}
+
+export function restoreMemoryProposal(id: string): Promise<{ card: MemoryProposalCard }> {
+  return requestJson(`/memory/proposals/${encodeURIComponent(id)}/restore`, { method: 'POST', body: '{}' });
+}
+
+export function consolidateMemory(): Promise<{ sessionId: string }> {
+  return requestJson('/memory/consolidate', { method: 'POST', body: '{}' });
+}
+
+export function fetchContextPreview(role: 'master' | 'worker', cwd: string): Promise<MemoryContextPreview> {
+  const params = new URLSearchParams({ role });
+  if (role === 'worker') params.set('cwd', cwd);
+  return requestJson(`/memory/context-preview?${params}`);
+}
+
+export function getBootstrapStatus(): Promise<BootstrapStatus> {
+  return requestJson('/bootstrap');
+}
+
+export function runBootstrap(generateMissingProfiles: boolean, ensureMaster: boolean): Promise<BootstrapStatus> {
+  return requestJson('/bootstrap', { method: 'POST', body: JSON.stringify({ generateMissingProfiles, ensureMaster }) });
 }
 
 export function approveMemoryProposal(
@@ -344,7 +388,7 @@ export function rejectMemoryProposal(id: string): Promise<{ card: MemoryProposal
   });
 }
 
-export function tidyMemories(): Promise<{ result: { deduplicatedCandidates: number; scannedFiles: number } }> {
+export function tidyMemories(): Promise<{ result: MemoryTidyReport }> {
   return requestJson('/memory/tidy', { method: 'POST', body: JSON.stringify({}) });
 }
 
@@ -390,6 +434,29 @@ export function deleteSchedule(id: string, expectedUpdatedAt?: string): Promise<
 
 export function runSchedule(id: string): Promise<{ result: unknown }> {
   return requestJson(`/schedules/${encodeURIComponent(id)}/run`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function fetchScheduleHistory(
+  id: string,
+  limit = 20,
+  before?: string,
+): Promise<{ history: ScheduleDeliveryHistoryResult }> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (before) params.set('before', before);
+  return requestJson(`/schedules/${encodeURIComponent(id)}/history?${params.toString()}`);
+}
+
+export function deleteInactiveSchedules(): Promise<{ result: unknown }> {
+  return requestJson('/schedules/inactive', {
+    method: 'DELETE',
+  });
+}
+
+export function adoptSchedule(id: string): Promise<{ task: TaskView }> {
+  return requestJson(`/schedules/${encodeURIComponent(id)}/adopt`, {
     method: 'POST',
     body: JSON.stringify({}),
   });

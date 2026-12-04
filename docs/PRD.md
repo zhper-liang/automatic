@@ -1,7 +1,7 @@
 # 产品需求文档（PRD）— dsh-autopilot
 
-> **版本**：v0.5（已全量落地 · 适配 DSH `0.2.2-rc.5`）
-> **一句话定位**：**给 DeepSeek Harness (DSH) 装上“自动挡”的双端个人助理插件——1 个 KV-Safe 长期在线总管统筹多工作区协作、三级漏斗低噪巡检分诊、融合自动化的 Hermes 对齐 5 列任务看板、以及带内置记忆技能与 Git 审计的双轨文件记忆系统。**
+> **版本**：v0.6（已全量落地 · 适配 DSH `0.2.2-rc.5`）
+> **一句话定位**：**给 DeepSeek Harness (DSH) 装上“自动挡”的双端个人助理插件——1 个 KV-Safe 长期在线总管统筹多工作区协作、三级漏斗低噪巡检分诊、原生融合自动化任务的 Hermes 对齐 5 列看板、以及带 0-Token 骨架初始化与 Git 审计的双轨文件记忆系统。**
 
 ---
 
@@ -46,9 +46,9 @@
 ## 3. 核心产品规格（v0.4 底座 + v0.5 长期运行升级）
 
 ### 3.1 左侧栏双入口 + 隐身总管工作区
-- 侧栏最前两栏为 **「总管助理」**（`order: -101`，直达 `autopilot-master` 原生对话）与 **「看板」**（`order: -100`，带待处理红点角标，打开看板与记忆中心工作台）。
+- 侧栏最前两栏为 **「总管助理」**（`order: -101`，直达 `autopilot-master` 原生对话）与 **「看板（自动化任务）」**（`order: -100`，带待处理红点角标，并自动收起 DSH 侧栏重复的原生「自动化任务」入口）。
 - 总管绑定专属 `~/.dsh/autopilot` 目录，自动过滤出用户工作区列表；总管与内部临时会话（`autopilot-triage-*` / `autopilot-distill-*`）均在侧栏会话列表中自动隐藏。
-- 工作台顶栏提供 **任务看板 / 记忆中心** 分段切换与实时 **KV 遥测徽标**；看板顶部内嵌总管速派框与默认配置折叠面板。
+- 工作台顶栏提供 **任务看板 / 自动化任务 / 记忆中心** 三视图分段切换、实时 **KV 遥测徽标** 与分裂按钮 **`+ 新建 [▾]`**；全部默认配置、双轨权限说明、0-Token 初始化与项目画像集中在「设置 → 自动挡」维护。
 
 ### 3.2 默认工作区由主管自动选择 + 项目画像 `profile.md`
 - 后端向总管注入可用工作区清单、各区 `board.md` 摘要与经用户审批的 **`long_term/workspaces/<ws>/profile.md`**（≤300 tokens 项目定位/技术栈/目录/铁律），让总管真正“懂项目”并自动选择最匹配 `cwd` 派单。
@@ -62,7 +62,7 @@
 ### 3.4 双轨文件记忆系统 + 权限边界清晰化 + 零 API Key 提炼
 - **系统 A（`runtime/` · 0 审批）**：Agent 推进任务时自动读写 `dispatch_state.md`、`board.md`、`scratchpad.md`、`plans/*.md`、`notes/*.md`，无需人工审批；`board.md` 机械头由 `tasks.json` 自动投影，零漂移。
 - **系统 B（`long_term/` · 人工审批 + Git 审计回滚）**：长期规则、偏好、项目画像与知识沉淀须经 `inbox/pending/` 提案审批或人工编辑入库；磁盘文件落盘即生效，Git commit 提供审计历史与一键回滚，且宿主侧 `git status` 自动检测未审批的脏改动并在记忆中心告警。
-- **用户自选记忆模型 + 零 API Key 提炼**：在看板默认配置与记忆中心顶部均可直接选择 **记忆模型（`memoryModel`）** 与 **巡检分诊模型（`triageModel`）**；未配置外部 OpenAI 兼容提炼端点时，点击「立即提炼」自动使用 `memoryModel` 运行一次性隔离提炼会话生成提案卡片。
+- **用户自选记忆模型 + 零 API Key 提炼**：在「设置 → 自动挡」可直接选择 **记忆模型（`memoryModel`）** 与 **巡检分诊模型（`triageModel`）**；未配置外部 OpenAI 兼容提炼端点时，点击「立即提炼」自动使用 `memoryModel` 运行一次性隔离提炼会话生成提案卡片。
 
 ### 3.5 心跳守门员与三级分诊漏斗
 - 修复免打扰分级（0-Token 看板推迟唤醒不受 `quietHours` 阻塞）、忙碌保护（运行中不误打断）、启动 5 秒补偿与一次性 `nextNudgeAt` / `deadline` 冷却解耦。
@@ -75,17 +75,14 @@
 
 ---
 
-## 4. 迭代路线图（v0.3 → v0.5 已全量落地）
+## 4. 迭代路线图（v0.3 → v0.6 已全量落地）
 
 | 阶段 | 状态 | 核心交付内容 |
 | :--- | :--- | :--- |
 | **v0.3 基线** | ✅ 已实现 | DSH `0.2.2-rc.5` 双端挂载、基础 4 列看板 + 右侧停靠、原生 `dsh-schedule` 代理、`Alt+K` 快捷捕获、初版三层记忆中控台与单测 |
-| **v0.4（Phase 0–3）** | ✅ 已完成 | 双轨文件记忆（`long_term/` + `runtime/` + `inbox/` + `FileMemoCache` + Git commit）、侧栏双入口 + 隐身总管工作区、移除独立 `SchedulesTab` 与新建任务融合自动化、Hermes 对齐 5 列看板 & Side Drawer、完善 `HeartbeatEngine` 守门员 5 项缺口 |
-| **v0.5 · Phase 0（KV 遥测基线）** | ✅ 已完成 | `src/telemetry.ts`、`GET /api/autopilot/telemetry`、`kv_telemetry.json` 与工作台顶栏 KV 指标；真机实证 DSH 每步 tool call 重算 `systemPrompt` |
-| **v0.5 · Phase 1（KV-Safe 冻结与尾部同步）** | ✅ 已完成 | `src/context-sync.ts`：`systemPrompt` 压缩间字节级 0 变更冻结、中场 `[Memory File Diff]`、双阈值（10 真实用户轮 / 90 分钟）+ 压缩重基线 + Hash Delta + 0 字节跳过、`autopilot_context_sync` |
-| **v0.5 · Phase 2（一次性便宜模型分诊）** | ✅ 已完成 | `src/triage.ts`：三级漏斗分诊会话（`autopilot-triage-*`）、`triageModel` / `triageEnabled` 配置、`NO_ACTION` 零污染主会话历史、异常安全回退 |
-| **v0.5 · Phase 3（单一真相源与宿主审计）** | ✅ 已完成 | `board.md` 机械 YAML 头由 `tasks.json` 自动投影、工作区 `profile.md` 一键生成提案流、`long_term/` 宿主 `git status` 脏改动检测与一键回滚/提交 |
-| **v0.5 · Phase 4（4 工具 + 内置技能 + 零 Key 提炼）** | ✅ 已完成 | 记忆工具收敛为 4 个、`skills/autopilot-memory/` 技能包与 `src/skills.ts` 默认勾选自动注入、前端 4 模型选择（含 `memoryModel` / `triageModel`）与零 API Key `autopilot-distill-*` 提炼 |
+| **v0.4（Phase 0–3）** | ✅ 已完成 | 双轨文件记忆（`long_term/` + `runtime/` + `inbox/` + `FileMemoCache` + Git commit）、侧栏双入口 + 隐身总管工作区、新建任务融合自动化、Hermes 对齐 5 列看板 & Side Drawer、完善 `HeartbeatEngine` 守门员 5 项缺口 |
+| **v0.5（Phase 0–4）** | ✅ 已完成 | `src/telemetry.ts` KV 遥测、压缩间 `systemPrompt` 字节级冻结与双阈值尾部增量、便宜模型一次性分诊（`autopilot-triage-*`）、`board.md` 单一真相源与 `long_term/` Git 脏改动审计、4 工具收敛、内置 `autopilot-memory` 技能与零 Key 提炼 |
+| **v0.6（原生融合与体验/性能重构）** | ✅ 已完成 | 原生整合 DSH 「自动化任务」为三视图 `看板（自动化任务）`（含 `AutomationView`、`ScheduleDetailDrawer`、运行记录与一键 `纳入看板`）；0-Token 4+4 记忆骨架初始化、旧记忆无损迁移与会话 JSONL 增量日志；全套 DSH 原生组件（`DshPrimitives`、`SkillPicker`）、设置页重构、记忆中心统一检索/懒加载 Git 回退/AI 整理/上下文预览，以及冷启动与渲染全链路性能优化 |
 
 ---
 

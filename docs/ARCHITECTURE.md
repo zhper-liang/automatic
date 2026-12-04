@@ -1,6 +1,6 @@
 # 系统架构设计文档 — dsh-autopilot
 
-> 本文说明 `dsh-autopilot` **v0.5** 作为 DeepSeek Harness (DSH `0.2.2-rc.5`) 双端 Cordis 插件的分层架构与实现细节。双轨记忆底座见 [MEMORY_CONTEXT.md](./MEMORY_CONTEXT.md)，v0.5 KV-Safe 上下文、巡检分诊与记忆技能规范见 [MEMORY_SKILL_AND_KV.md](./MEMORY_SKILL_AND_KV.md)。
+> 本文说明 `dsh-autopilot` **v0.6** 作为 DeepSeek Harness (DSH `0.2.2-rc.5`) 双端 Cordis 插件的分层架构与实现细节。双轨记忆底座见 [MEMORY_CONTEXT.md](./MEMORY_CONTEXT.md)，KV-Safe 上下文、巡检分诊与记忆技能规范见 [MEMORY_SKILL_AND_KV.md](./MEMORY_SKILL_AND_KV.md)。
 
 ---
 
@@ -12,9 +12,9 @@
 flowchart TB
   subgraph Client["浏览器端工作台 (src/client/ -> lib/client.js)"]
     SideEntry["侧栏最前双入口 + Alt+K 快捷捕获 + 右停靠看板"]
-    Workbench["工作台: 前置总管速派 + KV 遥测徽标 + 5 列看板 & Side Drawer"]
-    MemUI["记忆中心: 4 模型选择 + 提案审批 + 工作区画像 + long_term Git 审计告警 + .md 编辑器"]
-    CreateModal["融合新建弹窗: 分诊 / 立即执行 / 到期执行 / 周期自动化"]
+    Workbench["三视图工作台: 任务看板 · 自动化任务 (1:1 原生融合) · 记忆中心"]
+    Primitives["DSH 原生组件体系: DshPrimitives + SkillPicker + 设置 → 自动挡"]
+    MemUI["记忆中心: 统一筛选检索 · 隔离编辑器 · 懒加载 Git 回退 · 上下文预览"]
   end
 
   subgraph DSH["DeepSeek Harness (DSH 底座)"]
@@ -24,34 +24,32 @@ flowchart TB
   end
 
   subgraph Host["宿主端插件 (src/*.ts) + 内置技能 (skills/autopilot-memory/)"]
-    Index["index.ts: Cordis 装配与 ctx.effect 热重载清理"]
-    Router["router.ts: 主/子/分诊/提炼会话路由与 SSE 推送"]
+    Index["index.ts: Cordis 装配、0-Token 骨架初始化与 ctx.effect 清理"]
+    Router["router.ts + schedule.ts: 会话路由、日程绑定/采纳、O(1) 遥测与托管 SSE"]
     CtxSync["context-sync.ts + prompts.ts: 压缩间冻结 Prefix + 尾部 Snapshot/Delta"]
-    Triage["triage.ts: 三级漏斗一次性便宜模型分诊 (autopilot-triage-*)"]
-    Tel["telemetry.ts: 前缀求值/变更率与 Provider KV 缓存命中采集"]
+    Triage["triage.ts + telemetry.ts: 三级漏斗分诊与 KV 缓存命中统计"]
     HB["heartbeat.ts + inbox.ts: 确定性守门员、推迟唤醒与 EventInbox"]
-    Mem["memory.ts + dual-memory.ts + filememo.ts: 双轨存储、board 投影、Git 审计、整理与提炼"]
-    Skills["skills.ts + skills/autopilot-memory/: 默认勾选内置记忆技能加载与注入"]
-    Bridge["bridge.ts: /api/autopilot/* REST + SSE + 信任围栏"]
-    Tools["tools.ts: 总管/Worker/Triage/Distill 角色化工具集 (记忆收敛 4 工具)"]
+    Mem["memory.ts + dual-memory.ts + legacy-memory.ts + session-journal.ts + filememo.ts"]
+    Skills["skills.ts + skills/autopilot-memory/: 注册 DSH 技能表与独立注入开关"]
+    Bridge["bridge.ts: /api/autopilot/* REST + SSE + 日程历史/采纳/Git 懒加载路由"]
+    Tools["tools.ts: 角色化工具集 (记忆收敛 4 工具 + 日程绑定任务创建)"]
   end
 
   subgraph Storage["~/.dsh/autopilot/ (File-First)"]
-    LongTerm["long_term/ (系统 B · Git 管理 · 仅审批/人工写 + 宿主脏改动审计)"]
-    Runtime["runtime/ (系统 A · 0 审批直写 · board.md 机械头自动投影 + kv_telemetry.json)"]
+    LongTerm["long_term/ (系统 B · Git 管理 · 审批入库/回退 + 3s 缓存脏改动审计)"]
+    Runtime["runtime/ (系统 A · 0-Token 模板骨架 · board 投影 · 会话 JSONL 日志)"]
     InboxDir["inbox/ (pending 提案卡片 & archived 归档)"]
-    CoreFiles["tasks.json, inbox.json, settings.json"]
+    CoreFiles["tasks.json, inbox.json, settings.json (FileMemoCache 缓存)"]
   end
 
-  Client <-->|"同源 HTTP + SSE"| Bridge
+  Client <-->|"同源 HTTP + SSE (冷启动单次 /snapshot)"| Bridge
   Client -->|"DSH UI Slots"| Services
   Index --> Router & HB & Bridge
   Router <--> SC & Events
-  Router --> CtxSync & Triage & Tel & Tools & Inbox & Mem & Skills
+  Router --> CtxSync & Triage & Tools & Inbox & Mem & Skills
   HB --> Router
-  Bridge --> Router & Mem & Tel & Skills & Services
+  Bridge --> Router & Mem & Skills & Services
   Mem --> LongTerm & Runtime & InboxDir
-  Tel --> Runtime
   Router --> CoreFiles
 ```
 

@@ -1,3 +1,6 @@
+import { join } from 'node:path';
+import { withFileLock } from './filememo.ts';
+import { appendItem, itemBlocks, makeItem, renderItem } from './memory-items.ts';
 import { DualMemoryStore, projectBoardMetadata } from './dual-memory.ts';
 import { normalizeProjectCwd, projectKeyForCwd, type AutopilotStore } from './store.ts';
 import type {
@@ -7,7 +10,6 @@ import type {
   MemoryCandidate,
   MemoryDistillerConfig,
   MemoryFileEntry,
-  MemoryFindHit,
   MemoryFindResult,
   MemoryGitCommit,
   MemoryItem,
@@ -76,27 +78,38 @@ async function callOpenAiDistiller(
     }),
   });
 
-  if (!response.ok) return null;
+  if (!response.ok) throw new Error(`Memory distiller HTTP ${response.status}: ${await response.text()}`);
   const body = (await response.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
   };
   const raw = body.choices?.[0]?.message?.content;
-  if (!raw) return null;
+  if (!raw) throw new Error('Missing content in memory distiller response');
   return JSON.parse(raw) as DistilledMemory;
 }
 
-/**
- * 3-layer memory manager + candidate staging hub.
- * Strict rule: automatic distillation and tool proposals NEVER mutate formal memories directly;
- * everything enters `candidates.json` first and awaits explicit user assignment (and can be demoted back).
- */
+function normalizeMemoryText(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function bigrams(text: string): Set<string> {
+  const chars = [...text];
+  return new Set(chars.length < 2 ? chars : chars.slice(1).map((ch, i) => chars[i] + ch));
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  let overlap = 0;
+  for (const gram of a) if (b.has(gram)) overlap++;
+  return overlap / (a.size + b.size - overlap || 1);
+}
+
 export class MemoryManager {
   readonly dual: DualMemoryStore;
   private readonly store: AutopilotStore;
   private readonly config?: MemoryDistillerConfig;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
-  private readonly processedOffsets = new Map<string, number>();
+  private formalCache?: { value: FormalMemorySnapshot; expiresAt: number };
+  private candidatesCache?: { value: MemoryCandidate[]; expiresAt: number };
 
   constructor(
     store: AutopilotStore,
@@ -111,36 +124,27 @@ export class MemoryManager {
     this.now = now;
   }
 
+  invalidateViewCache(): void {
+    this.formalCache = undefined;
+    this.candidatesCache = undefined;
+  }
+
   private defaultTargetForLayer(layer: MemoryLayer, projectCwd?: string): string {
     if (layer === 'master') return 'long_term/global/persona.md';
     if (layer === 'project' && projectCwd?.trim()) {
       return `long_term/workspaces/${projectKeyForCwd(projectCwd)}/rules.md`;
     }
+    if (layer === 'project') throw new Error('projectCwd is required for project layer');
     return 'long_term/global/user_profile.md';
   }
 
   search(query: string, options?: { cwd?: string; includeMaster?: boolean; limit?: number }): MemorySearchHit[] {
-    const limit = options?.limit ?? 8;
-    const formalHits = this.store.searchFormal(query, options);
-    const mdHits = this.dual.searchMarkdownFiles(query, limit);
-    const normalizeSnippet = (s: string) => s.replace(/^[-*]\s+/, '').trim().toLowerCase();
-    const seen = new Set(formalHits.map((h) => normalizeSnippet(h.snippet)));
-    const merged = [...formalHits];
-    for (const hit of mdHits) {
-      const norm = normalizeSnippet(hit.snippet);
-      const alreadyCovered = [...seen].some((existing) => existing === norm || norm.includes(existing) || existing.includes(norm));
-      if (!alreadyCovered) {
-        seen.add(norm);
-        merged.push(hit);
-      }
-    }
-    return merged.sort((a, b) => b.score - a.score).slice(0, limit);
+    const result = this.find({ query, workerCwd: options?.cwd, limit: options?.limit, track: 'long_term', includeMaster: options?.includeMaster });
+    return (result.hits ?? []).map(hit => ({
+      path: hit.relPath, slug: hit.relPath, title: hit.title, score: hit.score, snippet: hit.snippet,
+    }));
   }
 
-  /**
-   * Unified L0 index + L1 scoped search for `autopilot_memory_find`.
-   * Supports directory browsing (no query) and scoped keyword search across `long_term/`, `runtime/`, and legacy formal items.
-   */
   find(options?: {
     query?: string;
     track?: 'long_term' | 'runtime' | 'all';
@@ -157,7 +161,8 @@ export class MemoryManager {
         : options.workspaceId.trim()
       : undefined;
 
-    const mdRes = this.dual.findMarkdown({
+    return this.dual.findMarkdown({
+      includeMaster: options?.includeMaster,
       query: options?.query,
       track: options?.track,
       workspaceId: resolvedWsId,
@@ -167,38 +172,6 @@ export class MemoryManager {
       nowMs: this.now().getTime(),
     });
 
-    if (mdRes.mode === 'index' || options?.track === 'runtime' || !options?.query?.trim()) {
-      return mdRes;
-    }
-
-    const limit = Math.max(1, Math.min(30, options.limit ?? 8));
-    const formalHits = this.store.searchFormal(options.query, {
-      cwd: options.workerCwd,
-      includeMaster: options.includeMaster,
-      limit,
-    });
-    const merged: MemoryFindHit[] = [...(mdRes.hits ?? [])];
-    const seen = new Set(merged.map((h) => h.snippet.replace(/^[-*]\s+/, '').trim().toLowerCase()));
-    for (const fh of formalHits) {
-      const norm = fh.snippet.replace(/^[-*]\s+/, '').trim().toLowerCase();
-      if ([...seen].some((s) => s === norm || s.includes(norm) || norm.includes(s))) continue;
-      seen.add(norm);
-      merged.push({
-        relPath: fh.path,
-        track: 'formal',
-        scope: fh.layer === 'project' ? 'workspace' : 'global',
-        ...(fh.projectCwd ? { workspaceId: projectKeyForCwd(fh.projectCwd) } : {}),
-        title: fh.title,
-        score: fh.score,
-        snippet: fh.snippet,
-      });
-    }
-
-    return {
-      mode: 'search',
-      totalScanned: mdRes.totalScanned,
-      hits: merged.sort((a, b) => b.score - a.score).slice(0, limit),
-    };
   }
 
   writeRuntimeMarkdown(
@@ -224,7 +197,9 @@ export class MemoryManager {
     content: string,
     commitMessage?: string,
   ): { relPath: string; absPath: string; updatedAt: string; committed?: boolean; commitHash?: string } {
-    return this.dual.writeMarkdownFile(relPath, content, commitMessage);
+    const res = this.dual.writeMarkdownFile(relPath, content, commitMessage);
+    this.invalidateViewCache();
+    return res;
   }
 
   listGitHistory(limit = 20): MemoryGitCommit[] {
@@ -239,22 +214,38 @@ export class MemoryManager {
     return this.dual.auditLongTermDirtyState(this.now().toISOString());
   }
 
-  auditLongTermAsync(): Promise<LongTermAuditResult> {
-    return this.dual.auditLongTermDirtyStateAsync(this.now().toISOString());
+  auditLongTermAsync(options?: { force?: boolean }): Promise<LongTermAuditResult> {
+    return this.dual.auditLongTermDirtyStateAsync(this.now().toISOString(), options);
   }
 
   revertLongTermDirty(): LongTermAuditResult {
-    return this.dual.revertLongTermDirty(this.now().toISOString());
+    const res = this.dual.revertLongTermDirty(this.now().toISOString());
+    this.invalidateViewCache();
+    return res;
   }
 
   acknowledgeLongTermDirty(message?: string): { committed: boolean; commitHash?: string; audit: LongTermAuditResult } {
-    return this.dual.acknowledgeLongTermDirty(message, this.now().toISOString());
+    const res = this.dual.acknowledgeLongTermDirty(message, this.now().toISOString());
+    this.invalidateViewCache();
+    return res;
   }
 
-  syncWorkspaceBoardHeader(cwd: string, openTasksInWorkspace: readonly TaskView[]): boolean {
+  ensureWorkspaceBoard(cwd: string, openTasksInWorkspace: readonly TaskView[]): boolean {
     const wsKey = projectKeyForCwd(cwd);
     const meta = projectBoardMetadata(wsKey, openTasksInWorkspace);
-    return this.dual.syncWorkspaceBoardHeader(wsKey, meta);
+    return this.dual.ensureWorkspaceBoard(wsKey, meta);
+  }
+
+  ensureWorkspaceScaffold(
+    workspaces: ReadonlyArray<{ cwd: string; openTasks: readonly TaskView[] }>,
+  ): { createdFiles: string[]; committed?: boolean; commitHash?: string } {
+    const mapped = workspaces.map(({ cwd, openTasks }) => {
+      const wsKey = projectKeyForCwd(cwd);
+      return { wsKey, meta: projectBoardMetadata(wsKey, openTasks) };
+    });
+    const res = this.dual.ensureWorkspaceScaffold(mapped);
+    if (res.createdFiles.length > 0) this.invalidateViewCache();
+    return res;
   }
 
   writeWorkspaceBoardNarrative(cwd: string, narrativeBody: string, openTasksInWorkspace: readonly TaskView[]): string {
@@ -276,242 +267,215 @@ export class MemoryManager {
     content: string;
     evidence?: string;
   }): MemoryProposalCard {
-    return this.dual.createProposal({ ...input, createdAt: this.now().toISOString() });
+    const card = this.dual.createProposal({ ...input, createdAt: this.now().toISOString() });
+    this.candidatesCache = undefined;
+    return card;
   }
 
-  approveProposal(
-    candidateId: string,
-    overrides?: {
-      target?: string;
-      section?: string;
-      action?: MemoryProposalAction;
-      content?: string;
-    },
-  ): { card: MemoryProposalCard; target: string; committed?: boolean; commitHash?: string } {
-    const result = this.dual.approveProposal(candidateId, overrides);
-    this.store.removeCandidate(candidateId);
-    return result;
-  }
-
-  rejectProposal(candidateId: string): MemoryProposalCard {
-    const archived = this.dual.rejectProposal(candidateId);
-    this.store.removeCandidate(candidateId);
-    return archived;
-  }
-
-  /** Magpie-style "Tidy now": deduplicates pending proposals/candidates and refreshes FileMemoCache. */
-  tidyMemories(): MemoryTidyResult {
-    this.dual.cache.invalidate();
-    const pending = this.dual.listProposals('pending');
-    const seen = new Set<string>();
-    let deduplicatedCandidates = 0;
-    for (const card of pending) {
-      const key = card.content.trim().toLowerCase();
-      if (seen.has(key)) {
-        this.dual.rejectProposal(card.candidateId);
-        this.store.removeCandidate(card.candidateId);
-        deduplicatedCandidates += 1;
-      } else {
-        seen.add(key);
-      }
-    }
-    const scannedFiles = this.dual.listMarkdownIndex().length;
-    return { deduplicatedCandidates, scannedFiles };
-  }
-
-  /* ----------------------- Candidate Staging Actions ---------------------- */
-
-  listCandidates(): MemoryCandidate[] {
-    return this.store.listCandidates();
-  }
-
-  proposeCandidate(input: {
-    content: string;
-    source: string;
-    suggestedLayer?: MemoryLayer;
-    suggestedProject?: string;
-    suggestedTarget?: string;
-    suggestedSection?: string;
-    action?: MemoryProposalAction;
-    evidence?: string;
-  }): { candidate: MemoryCandidate; card?: MemoryProposalCard; deduplicated: boolean } {
-    const content = input.content.trim();
-    if (!content) throw new Error('Memory candidate content must be non-empty');
-    const suggestedLayer: MemoryLayer = input.suggestedLayer ?? (input.suggestedProject ? 'project' : 'all-projects');
-    const target = input.suggestedTarget?.trim()
-      ? this.dual.resolveAllowedMarkdownPath(input.suggestedTarget.trim(), ['long_term']).relPath
-      : this.defaultTargetForLayer(suggestedLayer, input.suggestedProject);
-    const res = this.store.addCandidate({
-      content,
-      source: input.source,
-      suggestedLayer,
-      suggestedProject: input.suggestedProject,
-      createdAt: this.now().toISOString(),
-    });
-    if (!res.deduplicated) {
-      const card = this.dual.createProposal({
-        candidateId: res.candidate.id,
-        sourceSession: input.source,
-        suggestedTarget: target,
-        suggestedSection: input.suggestedSection,
-        action: input.action ?? 'append',
-        content,
-        evidence: input.evidence,
-        createdAt: res.candidate.createdAt,
-      });
-      return { ...res, card };
-    }
+  approveProposal(candidateId: string, overrides?: Parameters<DualMemoryStore['approveProposal']>[1]) {
+    const res = this.dual.approveProposal(candidateId, overrides);
+    this.invalidateViewCache();
     return res;
   }
 
-  promoteCandidate(
-    candidateId: string,
-    target: { layer: MemoryLayer; projectCwd?: string; content?: string },
-  ): { item: MemoryItem; candidate: MemoryCandidate } {
-    const candidate = this.store.listCandidates().find((c) => c.id === candidateId);
-    if (!candidate) throw new Error(`Memory candidate not found: ${candidateId}`);
+  rejectProposal(candidateId: string): MemoryProposalCard {
+    const card = this.dual.rejectProposal(candidateId);
+    this.candidatesCache = undefined;
+    return card;
+  }
 
-    const projectCwd = target.layer === 'project' ? target.projectCwd ?? candidate.suggestedProject : undefined;
-    if (target.layer === 'project' && !projectCwd?.trim()) {
-      throw new Error('projectCwd is required when promoting candidate to project layer');
-    }
+  restoreArchivedProposal(candidateId: string): MemoryProposalCard {
+    const card = this.dual.restoreArchivedProposal(candidateId);
+    this.candidatesCache = undefined;
+    return card;
+  }
 
-    const content = target.content?.trim() || candidate.content;
-    const removed = this.store.removeCandidate(candidateId);
-    if (!removed) throw new Error(`Memory candidate not found: ${candidateId}`);
+  deleteMarkdownFile(path: string) {
+    const res = this.dual.deleteMarkdownFile(path);
+    this.invalidateViewCache();
+    return res;
+  }
+  renameMarkdownFile(from: string, to: string) {
+    const res = this.dual.renameMarkdownFile(from, to);
+    this.invalidateViewCache();
+    return res;
+  }
+  getGitCommitDiff(hash: string) { return this.dual.getGitCommitDiff(hash); }
+  revertLongTermToCommit(hash: string, relPath?: string) {
+    const res = this.dual.revertLongTermToCommit(hash, relPath);
+    this.invalidateViewCache();
+    return res;
+  }
 
-    try {
-      const item = this.store.addFormalItem(target.layer, content, this.now().toISOString(), projectCwd);
-      try {
-        this.dual.approveProposal(candidateId, {
-          target: this.defaultTargetForLayer(target.layer, projectCwd),
-          content,
-        });
-      } catch {
-        // Legacy candidate without a matching inbox/pending card is fine.
+  tidyMemories(): MemoryTidyResult {
+    this.dual.cache.invalidate();
+    this.invalidateViewCache();
+    const seen = new Map<string, Set<string>[]>();
+    const exactTexts = new Set<string>();
+    const files = this.dual.listMarkdownIndex();
+    const report: MemoryTidyResult = { deduplicatedCandidates: 0, scannedFiles: files.length,
+      exactDuplicates: 0, similarDuplicates: 0, alreadyInTarget: 0, runtimeWarnings: [] };
+    for (const card of this.listProposals('pending').sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      const key = JSON.stringify([card.suggestedTarget, card.suggestedSection, card.action]);
+      const previous = seen.get(key) ?? [];
+      const text = normalizeMemoryText(card.content);
+      const grams = bigrams(text);
+      const document = normalizeMemoryText(this.readMarkdownFile(card.suggestedTarget)?.content ?? '');
+      if (document.includes(text)) report.alreadyInTarget++;
+      else if (exactTexts.has(JSON.stringify([key, text]))) report.exactDuplicates++;
+      else if (previous.some(p => jaccard(p, grams) >= 0.82)) report.similarDuplicates++;
+      else {
+        previous.push(grams);
+        exactTexts.add(JSON.stringify([key, text]));
+        seen.set(key, previous);
+        continue;
       }
-      return { item, candidate: removed };
-    } catch (error) {
-      // Roll back candidate removal if formal write fails.
-      this.store.addCandidate(removed);
-      throw error;
+      exactTexts.add(JSON.stringify([key, text]));
+      this.rejectProposal(card.candidateId);
+      report.deduplicatedCandidates++;
     }
+    const openTasks = this.store.listTasks({ status: 'open' });
+    for (const file of files.filter(f => f.track === 'runtime')) {
+      const limit = file.relPath.endsWith('/board.md') ? 1600 :
+        file.relPath === 'runtime/orchestrator/dispatch_state.md' ? 2400 : undefined;
+      if (limit && file.charCount > limit) report.runtimeWarnings.push(`${file.relPath} 超出预算（${file.charCount}/${limit} 字）`);
+      const plan = /\/plans\/([^/]+)\.md$/.exec(file.relPath);
+      const taskIds = plan ? [plan[1]] : file.relPath.endsWith('/scratchpad.md')
+        ? (file.headings ?? []).flatMap(h => /^\[([^\]]+)\]/.exec(h)?.slice(1) ?? []) : [];
+      for (const taskId of taskIds) {
+        if (!openTasks.some(t => t.id === taskId && t.cwd && projectKeyForCwd(t.cwd) === file.workspaceId)) {
+          report.runtimeWarnings.push(`${file.relPath} 孤儿草稿（${taskId}）`);
+        }
+      }
+    }
+    return report;
+  }
+
+  private toCandidate(card: MemoryProposalCard): MemoryCandidate {
+    const suggestedLayer: MemoryLayer = card.suggestedTarget === 'long_term/global/persona.md' ? 'master'
+      : card.suggestedTarget.startsWith('long_term/workspaces/') ? 'project' : 'all-projects';
+    return { id: card.candidateId, source: card.sourceSession, content: card.content, createdAt: card.createdAt,
+      suggestedLayer, ...(card.suggestedProject ? { suggestedProject: card.suggestedProject } : {}) };
+  }
+
+  listCandidates(): MemoryCandidate[] {
+    const nowMs = Date.now();
+    if (this.candidatesCache && nowMs < this.candidatesCache.expiresAt) {
+      return this.candidatesCache.value;
+    }
+    const value = this.listProposals('pending').map(card => this.toCandidate(card));
+    this.candidatesCache = { value, expiresAt: nowMs + 1_500 };
+    return value;
+  }
+
+  proposeCandidate(input: {
+    content: string; source: string; suggestedLayer?: MemoryLayer; suggestedProject?: string;
+    suggestedTarget?: string; suggestedSection?: string; action?: MemoryProposalAction; evidence?: string;
+  }): { candidate: MemoryCandidate; card: MemoryProposalCard; deduplicated: boolean } {
+    const content = input.content.trim();
+    if (!content) throw new Error('Memory candidate content must be non-empty');
+    const layer = input.suggestedLayer ?? (input.suggestedProject ? 'project' : 'all-projects');
+    const target = this.dual.resolveAllowedMarkdownPath(input.suggestedTarget || this.defaultTargetForLayer(layer, input.suggestedProject), ['long_term']).relPath;
+    const action = input.action ?? 'append';
+    const section = input.suggestedSection?.trim() || undefined;
+    return withFileLock(join(this.dual.inboxDir, '.propose.lock'), () => {
+      const matching = this.listProposals('pending').find(card => card.suggestedTarget === target &&
+        card.action === action && card.suggestedSection === section && normalizeMemoryText(card.content) === normalizeMemoryText(content));
+      const card = matching ?? this.dual.createProposal({
+        sourceSession: input.source, suggestedTarget: target, suggestedProject: input.suggestedProject,
+        suggestedSection: section, action, content, evidence: input.evidence, createdAt: this.now().toISOString(),
+      });
+      if (!matching) this.candidatesCache = undefined;
+      return { candidate: this.toCandidate(card), card, deduplicated: Boolean(matching) };
+    });
+  }
+
+  promoteCandidate(candidateId: string, target: { layer: MemoryLayer; projectCwd?: string; content?: string }) {
+    const candidate = this.listCandidates().find(c => c.id === candidateId);
+    if (!candidate) throw new Error(`Memory candidate not found: ${candidateId}`);
+    const projectCwd = target.projectCwd ?? candidate.suggestedProject;
+    const item = this.addFormal({ layer: target.layer, projectCwd, content: target.content?.trim() || candidate.content });
+    this.dual.archiveProposal(candidateId, 'approved', { suggestedTarget: this.defaultTargetForLayer(target.layer, projectCwd), content: item.content });
+    return { item, candidate };
   }
 
   dropCandidate(candidateId: string): MemoryCandidate | undefined {
-    const removed = this.store.removeCandidate(candidateId);
-    try {
-      this.dual.rejectProposal(candidateId);
-    } catch {
-      // Ignore if no matching proposal card exists.
-    }
-    return removed;
+    const candidate = this.listCandidates().find(c => c.id === candidateId);
+    if (candidate) this.rejectProposal(candidateId);
+    return candidate;
   }
 
-  /* ------------------------- Formal Layer Actions ------------------------- */
-
   listFormal(): FormalMemorySnapshot {
-    return this.store.listFormalMemories();
+    const nowMs = Date.now();
+    if (this.formalCache && nowMs < this.formalCache.expiresAt) {
+      return this.formalCache.value;
+    }
+    const items = (path: string) => itemBlocks(this.readMarkdownFile(path)?.content ?? '').map(b => b.item);
+    const projects = this.dual.listMarkdownIndex('long_term').flatMap(file => {
+      if (!file.workspaceId || file.relPath !== `long_term/workspaces/${file.workspaceId}/rules.md`) return [];
+      const content = this.readMarkdownFile(file.relPath)!.content;
+      const encodedCwd = /^<!-- project-cwd (\S+) -->$/m.exec(content)?.[1];
+      return [{ key: file.workspaceId, cwd: encodedCwd ? decodeURIComponent(encodedCwd) : file.workspaceId,
+        items: itemBlocks(content).map(b => b.item) }];
+    });
+    const value = { master: items(this.defaultTargetForLayer('master')), allProjects: items(this.defaultTargetForLayer('all-projects')), projects };
+    this.formalCache = { value, expiresAt: nowMs + 2_000 };
+    return value;
   }
 
   addFormal(input: { layer: MemoryLayer; projectCwd?: string; content: string }): MemoryItem {
-    const trimmed = input.content.trim();
-    if (!trimmed) throw new Error('Memory content must be non-empty');
-    return this.store.addFormalItem(input.layer, trimmed, this.now().toISOString(), input.projectCwd);
+    const path = this.defaultTargetForLayer(input.layer, input.projectCwd);
+    let document = this.readMarkdownFile(path)?.content ?? '';
+    const item = makeItem(input.content, this.now().toISOString());
+    const existing = itemBlocks(document).find(b => normalizeMemoryText(b.item.content) === normalizeMemoryText(item.content));
+    if (existing) return existing.item;
+    if (input.layer === 'project' && input.projectCwd && !/^<!-- project-cwd /m.test(document)) {
+      document += `\n<!-- project-cwd ${encodeURIComponent(normalizeProjectCwd(input.projectCwd))} -->\n`;
+    }
+    this.writeMarkdownFile(path, appendItem(document, item));
+    return item;
+  }
+
+  private editFormal(input: { layer: MemoryLayer; projectCwd?: string; id: string }, content?: string): MemoryItem | undefined {
+    const path = this.defaultTargetForLayer(input.layer, input.projectCwd);
+    const document = this.readMarkdownFile(path)?.content ?? '';
+    const block = itemBlocks(document).find(b => b.item.id === input.id);
+    if (!block) return undefined;
+    const item = content === undefined ? block.item : { ...block.item, content, updatedAt: this.now().toISOString() };
+    this.writeMarkdownFile(path, document.slice(0, block.start) + (content === undefined ? '' : renderItem(item)) + document.slice(block.end));
+    return item;
   }
 
   updateFormal(input: { layer: MemoryLayer; projectCwd?: string; id: string; content: string }): MemoryItem | undefined {
-    const trimmed = input.content.trim();
-    if (!trimmed) throw new Error('Memory content must be non-empty');
-    return this.store.updateFormalItem(input.layer, input.id, trimmed, this.now().toISOString(), input.projectCwd);
+    if (!input.content.trim()) throw new Error('Memory content must be non-empty');
+    return this.editFormal(input, input.content.trim());
   }
 
   deleteFormal(input: { layer: MemoryLayer; projectCwd?: string; id: string }): MemoryItem | undefined {
-    return this.store.deleteFormalItem(input.layer, input.id, input.projectCwd);
+    return this.editFormal(input);
   }
 
-  /** Moves an active formal memory item back into candidates.json for re-editing or layer reassignment. */
-  demoteToCandidate(input: {
-    layer: MemoryLayer;
-    projectCwd?: string;
-    id: string;
-  }): { candidate: MemoryCandidate; removed: MemoryItem } {
-    const removed = this.store.deleteFormalItem(input.layer, input.id, input.projectCwd);
+  demoteToCandidate(input: { layer: MemoryLayer; projectCwd?: string; id: string }) {
+    const path = this.defaultTargetForLayer(input.layer, input.projectCwd);
+    const removed = itemBlocks(this.readMarkdownFile(path)?.content ?? '').find(b => b.item.id === input.id)?.item;
     if (!removed) throw new Error(`Formal memory item not found: ${input.id}`);
-
-    try {
-      const { candidate } = this.store.addCandidate({
-        content: removed.content,
-        source: `从「${layerDisplayName(input.layer, input.projectCwd)}」正式记忆退回候选区`,
-        suggestedLayer: input.layer,
-        suggestedProject: input.layer === 'project' ? input.projectCwd : undefined,
-        createdAt: this.now().toISOString(),
-      });
-      return { candidate, removed };
-    } catch (error) {
-      this.store.addFormalItem(input.layer, removed.content, removed.updatedAt, input.projectCwd);
-      throw error;
-    }
+    const { candidate } = this.proposeCandidate({ content: removed.content, suggestedLayer: input.layer,
+      suggestedProject: input.projectCwd, source: `从「${layerDisplayName(input.layer, input.projectCwd)}」正式记忆退回候选区` });
+    this.deleteFormal(input);
+    return { removed, candidate };
   }
-
-  /* -------------------- Context Building (Soft-Prior) --------------------- */
 
   buildContextMemoryBlock(role: 'master' | 'worker', cwd?: string): string {
-    const lines: string[] = [
-      `> ${MEMORY_SOFT_PRIOR_DISCLAIMER}`,
-      '',
-    ];
-
-    const globalMd = this.dual.readGlobalStaticFiles();
-
-    if (role === 'master') {
-      const masterItems = this.store.listLayerItems('master');
-      const allProjectItems = this.store.listLayerItems('all-projects');
-
-      if (globalMd.persona) {
-        lines.push('### long_term/global/persona.md', globalMd.persona, '');
-      }
-      if (globalMd.userProfile) {
-        lines.push('### long_term/global/user_profile.md', globalMd.userProfile, '');
-      }
-      if (globalMd.proactivePolicy) {
-        lines.push('### long_term/global/proactive_policy.md', globalMd.proactivePolicy, '');
-      }
-      if (masterItems.length) {
-        lines.push('### 主管层记忆（仅作软先验参考）');
-        lines.push(masterItems.map((i) => `- ${i.content}`).join('\n'));
-        lines.push('');
-      }
-      if (allProjectItems.length) {
-        lines.push('### 所有项目通用记忆（仅作软先验参考）');
-        lines.push(allProjectItems.map((i) => `- ${i.content}`).join('\n'));
-      }
-      return lines.join('\n').trim();
+    const { persona, userProfile, proactivePolicy } = this.dual.readGlobalStaticFiles();
+    const lines = [`> ${MEMORY_SOFT_PRIOR_DISCLAIMER}`];
+    if (role === 'master') lines.push('### long_term/global/persona.md', persona, '### long_term/global/proactive_policy.md', proactivePolicy);
+    lines.push('### long_term/global/user_profile.md', userProfile);
+    if (role === 'worker' && cwd) {
+      const key = projectKeyForCwd(cwd);
+      const rules = this.dual.readWorkspaceLongTermRules(key);
+      lines.push(`### 当前项目记忆：${normalizeProjectCwd(cwd)}`, rules || '- （暂无）');
     }
-
-    const allProjectItems = this.store.listLayerItems('all-projects');
-    const normalizedCwd = cwd ? normalizeProjectCwd(cwd) : undefined;
-    const projectItems = normalizedCwd ? this.store.listLayerItems('project', normalizedCwd) : [];
-    const wsRules = normalizedCwd ? this.dual.readWorkspaceLongTermRules(projectKeyForCwd(normalizedCwd)) : '';
-
-    if (globalMd.userProfile) {
-      lines.push('### long_term/global/user_profile.md', globalMd.userProfile, '');
-    }
-    if (allProjectItems.length) {
-      lines.push('### 所有项目通用记忆（仅作软先验参考）');
-      lines.push(allProjectItems.map((i) => `- ${i.content}`).join('\n'));
-    }
-    if (normalizedCwd) {
-      lines.push('');
-      lines.push(`### 当前项目记忆：${normalizedCwd}（仅作软先验参考）`);
-      if (wsRules) lines.push(wsRules);
-      if (projectItems.length) {
-        lines.push(projectItems.map((i) => `- ${i.content}`).join('\n'));
-      } else if (!wsRules) {
-        lines.push('- （暂无）');
-      }
-    }
-    return lines.join('\n').trim();
+    return lines.join('\n\n').replace(/^<!-- (?:\/?memory-item|project-cwd)\b[^\n]*?-->\n?/gm, '').trim();
   }
 
   /* ---------------------- Candidate-Only Distillation --------------------- */
@@ -537,14 +501,7 @@ export class MemoryManager {
     if (!this.config?.enabled) {
       return { distilled: false, candidatesAdded: 0 };
     }
-    const prevOffset = this.processedOffsets.get(sessionId) ?? 0;
-    if (turns.length <= prevOffset) {
-      return { distilled: false, candidatesAdded: 0 };
-    }
-
-    const delta = turns.slice(prevOffset);
-    this.processedOffsets.set(sessionId, turns.length);
-    const transcript = delta.map((item) => `[${item.role}] ${item.text}`).join('\n');
+    const transcript = turns.map((item) => `[${item.role}] ${item.text}`).join('\n');
     if (transcript.trim().length < 20) {
       return { distilled: false, candidatesAdded: 0 };
     }

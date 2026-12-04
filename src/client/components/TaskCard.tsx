@@ -15,6 +15,9 @@ import {
 import {
   computeSnoozeIso,
   formatCompactTime,
+  formatRelativeScheduleTime,
+  formatScheduleRule,
+  type NativeScheduleView,
   formatModelLabel,
   formatTaskStatusLabel,
   nativePendingLabel,
@@ -280,6 +283,110 @@ export function NativePendingCard({
         >
           <ExternalLinkIcon size={11} />
           <span>前往批准 / 回复</span>
+        </button>
+      </div>
+    </article>
+  );
+}
+
+export function NativeScheduleCard({ schedule, openSession }: {
+  schedule: NativeScheduleView;
+  openSession: (id: string) => void;
+}) {
+  const { item, cwd, sessionId } = schedule;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const paused = item.status === 'paused';
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <article
+      className="ap-card ap-card-native"
+      data-native-schedule={item.id}
+      onClick={() => clientStore.openScheduleDrawer(item.id)}
+    >
+      <div className="ap-card-top">
+        <span className="ap-card-title">{item.title}</span>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+          <span className="ap-status-chip ap-status-source">原生定时</span>
+          <span className={`ap-status-chip${item.executionActive ? ' ap-status-running' : ''}`}>
+            {item.executionActive ? '运行中' : paused ? '已暂停' : '已排期'}
+          </span>
+        </div>
+      </div>
+      <div className="ap-card-summary">
+        {formatScheduleRule(item)}
+        {item.prompt && item.prompt !== item.title ? ` · ${item.prompt}` : ''}
+      </div>
+      <div className="ap-pills">
+        {!paused && (
+          <span className="ap-pill" title={item.scheduledAt}>
+            <ClockIcon size={11} />
+            <span>{formatRelativeScheduleTime(item.scheduledAt)}</span>
+          </span>
+        )}
+        {cwd && (
+          <span className="ap-pill" title={cwd}>
+            <FolderIcon size={11} />
+            <span>{shortPath(cwd)}</span>
+          </span>
+        )}
+      </div>
+      {error && <div className="ap-card-error-text" role="alert">{error}</div>}
+      <div className="ap-card-actions" onClick={(e) => e.stopPropagation()}>
+        <button
+          type="button"
+          className="ap-btn ap-btn-sm ap-btn-primary"
+          disabled={busy}
+          onClick={() => void run(async () => { await clientStore.adoptSchedule(item.id); })}
+        >
+          纳入看板
+        </button>
+        <button
+          type="button"
+          className="ap-btn ap-btn-sm ap-btn-ghost"
+          disabled={busy || item.executionActive}
+          onClick={() => void run(() => clientStore.runScheduleNow(item.id))}
+        >
+          立即运行
+        </button>
+        <button
+          type="button"
+          className="ap-btn ap-btn-sm ap-btn-ghost"
+          disabled={busy}
+          onClick={() => void run(() => clientStore.toggleScheduleActive(item.id, paused, item.updatedAt))}
+        >
+          {paused ? '恢复' : '暂停'}
+        </button>
+        {sessionId && (
+          <button
+            type="button"
+            className="ap-btn ap-btn-sm ap-btn-ghost"
+            onClick={() => openSession(sessionId)}
+          >
+            会话
+          </button>
+        )}
+        <button
+          type="button"
+          className="ap-btn ap-btn-sm ap-btn-danger"
+          disabled={busy}
+          onClick={() => {
+            if (window.confirm(`删除日程「${item.title}」？`)) {
+              void run(() => clientStore.deleteSchedule(item.id, item.updatedAt));
+            }
+          }}
+        >
+          删除
         </button>
       </div>
     </article>

@@ -2,7 +2,7 @@
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { AutopilotStore, EventInbox } from '../lib/index.js';
+import { AutopilotStore, EventInbox, MemoryManager } from '../lib/index.js';
 
 function expandHome(inputPath) {
   if (!inputPath || inputPath === '~') return homedir();
@@ -94,7 +94,7 @@ if (candidateText) {
     console.log(JSON.stringify(out, null, 2));
   } else {
     const store = new AutopilotStore(stateDir);
-    const out = store.addCandidate({
+    const out = new MemoryManager(store).proposeCandidate({
       content: candidateText,
       source,
       suggestedLayer,

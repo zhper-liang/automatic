@@ -123,7 +123,7 @@ function normalizeSuggestedTarget(rawTarget: string | undefined, workerWsKey?: s
  * - Distill (ephemeral): `autopilot_memory_find` + `autopilot_memory_propose` ONLY (writes strictly to `inbox/pending/`)
  */
 export function buildAutopilotTools(deps: {
-  role: 'master' | 'worker' | 'triage' | 'distill';
+  role: 'master' | 'worker' | 'triage' | 'distill' | 'consolidate';
   task?: Task;
   triageSessionId?: string;
   store: AutopilotStore;
@@ -134,6 +134,7 @@ export function buildAutopilotTools(deps: {
   now: () => Date;
   fetchImpl: typeof fetch;
 }): DshToolSpec[] {
+  const memorySession = deps.role === 'distill' || deps.role === 'consolidate';
   const workerWsKey = deps.task?.cwd ? projectKeyForCwd(deps.task.cwd) : undefined;
 
   const memoryFindTool = jsonTool(
@@ -175,7 +176,7 @@ export function buildAutopilotTools(deps: {
         track,
         workspaceId: deps.role === 'worker' ? undefined : workspaceId,
         workerCwd: deps.role === 'worker' ? deps.task?.cwd : undefined,
-        includeMaster: deps.role === 'master' || deps.role === 'triage' || deps.role === 'distill',
+        includeMaster: deps.role === 'master' || deps.role === 'triage' || memorySession,
         updatedWithinDays,
         limit,
       });
@@ -421,11 +422,20 @@ export function buildAutopilotTools(deps: {
       const rawAction = asOptionalString(args.action);
       const action: MemoryProposalAction | undefined =
         rawAction === 'append' || rawAction === 'replace_section' || rawAction === 'new_file' ? rawAction : undefined;
+      if (deps.role === 'consolidate') {
+        if (action !== 'replace_section' || !suggestedTarget || !suggestedSection) {
+          throw new Error('Memory consolidation requires a replace_section proposal with a target and section');
+        }
+        const file = deps.memory.readMarkdownFile(suggestedTarget);
+        if (!file?.content.split(/\r?\n/).some(line => /^#{1,6}\s+/.test(line) && line === suggestedSection)) {
+          throw new Error('Consolidation target heading not found');
+        }
+      }
       const evidence = asOptionalString(args.evidence);
       const reason = asOptionalString(args.reason);
       const source =
         reason ??
-        (deps.role === 'distill'
+        (memorySession
           ? '来自旁路模型自动提炼'
           : deps.task
             ? `来自子任务「${deps.task.title}」提议`
@@ -451,7 +461,7 @@ export function buildAutopilotTools(deps: {
     },
   );
 
-  if (deps.role === 'distill') {
+  if (memorySession) {
     return [memoryFindTool, memoryProposeTool];
   }
 
@@ -579,6 +589,22 @@ export function buildAutopilotTools(deps: {
             enum: ['running', 'later', 'triage'],
             description: 'Default "running" dispatches immediately; "later" puts into Scheduled/Paused; "triage" puts rough ideas into Triage without starting a worker yet.',
           },
+          schedule: {
+            type: 'object',
+            description:
+              'Optional native dsh-schedule binding (preferred over raw schedule_create for reminders, timed tasks, and recurring automations).',
+            properties: {
+              mode: { type: 'string', enum: ['once', 'recurring'] },
+              summary: { type: 'string', description: 'Short human-readable schedule summary.' },
+              paused: { type: 'boolean' },
+              timing: {
+                type: 'object',
+                description:
+                  'DSH native ScheduleTiming: { kind: "at", at: ISO | { date, time, time_zone } } | { kind: "after", after_seconds } | { kind: "every", every_seconds } | { kind: "daily", daily: { time, time_zone } } | { kind: "weekly", weekly: { time, time_zone, weekdays } } | { kind: "cron", cron: { expression, time_zone } } | { kind: "rrule", rrule }.',
+                additionalProperties: true,
+              },
+            },
+          },
         },
         required: ['title', 'prompt'],
       },
@@ -590,11 +616,35 @@ export function buildAutopilotTools(deps: {
           const effort = asOptionalString(args.reasoningEffort);
           if (modelSpec && effort) modelSpec = { ...modelSpec, reasoningEffort: effort };
         }
+        const rawSchedule =
+          args.schedule && typeof args.schedule === 'object' && !Array.isArray(args.schedule)
+            ? (args.schedule as {
+                mode?: string;
+                summary?: string;
+                paused?: boolean;
+                timing?: Record<string, unknown>;
+              })
+            : undefined;
+        const scheduleBinding = rawSchedule
+          ? {
+              mode: (rawSchedule.mode === 'once' ? 'once' : 'recurring') as 'once' | 'recurring',
+              ...(typeof rawSchedule.summary === 'string' && rawSchedule.summary.trim()
+                ? { summary: rawSchedule.summary.trim() }
+                : {}),
+              ...(rawSchedule.paused === true ? { paused: true } : {}),
+            }
+          : undefined;
         const startMode =
-          args.startMode === 'triage' ? 'triage' : args.startMode === 'later' ? 'later' : 'running';
+          args.startMode === 'triage'
+            ? 'triage'
+            : args.startMode === 'later'
+              ? 'later'
+              : scheduleBinding && args.startMode !== 'running'
+                ? 'later'
+                : 'running';
         const snoozeAction: SnoozeAction | undefined =
           args.snoozeAction === 'wake_worker' ? 'wake_worker' : args.snoozeAction === 'notify' ? 'notify' : undefined;
-        const task = await deps.router.createTask({
+        const task = await deps.router.createScheduledTask({
           title: asString(args.title, 'title'),
           prompt: asString(args.prompt, 'prompt'),
           description: asOptionalString(args.description),
@@ -602,6 +652,8 @@ export function buildAutopilotTools(deps: {
           deadline: asOptionalString(args.deadline),
           nextNudgeAt: asOptionalString(args.nextNudgeAt),
           snoozeAction,
+          schedule: scheduleBinding,
+          scheduleTiming: rawSchedule?.timing,
           priority: typeof args.priority === 'number' && Number.isFinite(args.priority) ? args.priority : undefined,
           model: modelSpec,
           skills: asOptionalStringArray(args.skills),

@@ -1,3 +1,4 @@
+import { resolveEffectiveSkills } from './skills.ts';
 import type {
   AutopilotSettings,
   CompiledMasterContext,
@@ -6,6 +7,8 @@ import type {
   TaskView,
   WorkspaceSummary,
 } from './types.ts';
+
+const MEMORY_SKILL_GUIDANCE = '跨区调度、超过 4 步的任务、排错、跨天续跑及上下文压缩前后，按 autopilot-memory 技能读取或更新对应记忆文件。';
 
 export interface WorkspaceBoardDigest {
   path: string;
@@ -71,7 +74,8 @@ export function formatSettingsSummary(settings?: AutopilotSettings): string {
   } else if (settings.defaultCwd) {
     parts.push(`默认工作区=${settings.defaultCwd}`);
   }
-  if (settings.enabledSkills?.length) parts.push(`常用技能=${settings.enabledSkills.join(', ')}`);
+  const skills = resolveEffectiveSkills(settings);
+  if (skills.length) parts.push(`常用技能=${skills.join(', ')}`);
   return parts.length ? `当前看板配置：${parts.join(' | ')}` : '';
 }
 
@@ -95,7 +99,8 @@ export function compileMasterContext(input: MasterContextInput): CompiledMasterC
     '你是用户的自动挡总管助理（dsh-autopilot），与用户的「任务看板」共享同一份任务、工作区与配置状态。',
     '',
     '## 工作原则',
-    '1. 简单问题直接回答；需要持续跟进、查资料、写代码或独立上下文的事务，用 `autopilot_task_create` 拆成独立子会话执行。若用户只是随口提出粗略想法且尚缺关键要求，可先用 `startMode: "triage"` 放入「分诊 / 待完善」列，待补充明确后再启动。',
+    input.bundledSkillsBlock?.includes('### 内置技能：autopilot-memory') ? MEMORY_SKILL_GUIDANCE : '',
+    '1. 简单问题直接回答；需要持续跟进、查资料、写代码或独立上下文的事务，用 `autopilot_task_create` 拆成独立子会话执行。若用户只是随口提出粗略想法且尚缺关键要求，可先用 `startMode: "triage"` 放入「分诊 / 待完善」列，待补充明确后再启动。凡用户要求设置定时提醒、预约执行或周期自动化任务，**优先调用 `autopilot_task_create` 并传入 `schedule` 参数**直接创建绑定原生调度的看板任务，不要单独调用零散的 `schedule_create`（以便在看板中统一跟踪、编辑与验收）。',
     '2. 【默认工作区由你自动选择】当用户未显式指定目录时，请根据运行态面板中的「可用工作区清单」与任务语义自动选择最匹配的 `cwd` 传入 `autopilot_task_create`；若用户口头指定了模型（如 "deepseek-reasoner"）、目录、技能或优先级，则优先按用户要求覆盖。',
     '3. 用户随口补充既有事务时，对照最新任务列表，用 `autopilot_task_send` 路由到原任务子会话，不要重复新建任务。',
     '4. 保持总管上下文轻量：需要深挖某个任务或工作区细节时，按需调用 `autopilot_task_read` 或 `autopilot_workspace_list` 临时挂载（Focus Slot），处理完不必重复携带冗长日志。',
@@ -181,6 +186,7 @@ export function buildWorkerPrompt(task: Task, memoryBlock: string, bundledSkills
     task.schedule?.summary ? `关联调度：${task.schedule.mode === 'recurring' ? '重复' : '定时'} (${task.schedule.summary})` : '',
     task.skills?.length ? `优先参考技能：${task.skills.join(', ')}` : '',
     '请专注推进本任务，充分利用当前环境已安装的通用工具与 MCP。查记忆目录/历史事实调用 `autopilot_memory_find`（配合原生读文件工具按需读 `absPath`）；更新本区运行态面板或调研笔记调用 `autopilot_runtime_write`（如 `board.md` / `scratchpad.md` / `plans/<name>.md`，`board.md` 只写叙述节）；值得跨任务留存的经验调用 `autopilot_memory_propose`（带 `suggestedTarget` 与 `evidence`）提议进入候选区。',
+    bundledSkillsBlock?.includes('### 内置技能：autopilot-memory') ? MEMORY_SKILL_GUIDANCE : '',
     '【重要】当你完成交付、遇到阻塞、或有 2～4 个明确方案需要用户拍板时，请调用 `autopilot_report`（填写 status、summary，必要时附带 ask、options 和 deliverables），系统会在看板卡片上自动渲染可点击按钮给用户。',
     '',
     '## 记忆上下文（软先验参考）',

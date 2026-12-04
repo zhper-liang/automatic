@@ -1,3 +1,4 @@
+import type { NativeSchedule } from '../schedule.ts';
 export type KanbanColumn = 'triage' | 'later' | 'running' | 'needs_you' | 'done';
 
 export type TaskStatus = 'triage' | 'active' | 'waiting_user' | 'done' | 'paused';
@@ -12,6 +13,7 @@ export interface TaskScheduleBinding {
   summary?: string;
   nextRunAt?: string;
   paused?: boolean;
+  executionActive?: boolean;
 }
 
 export interface ModelSelectionSpec {
@@ -57,6 +59,7 @@ export interface AutopilotSettings {
   triageEnabled?: boolean;
   defaultCwd?: string;
   autoSelectWorkspace?: boolean;
+  memorySkillEnabled?: boolean;
   enabledSkills?: string[];
   wakeMasterOnWorkerDone: boolean;
 }
@@ -145,13 +148,72 @@ export interface MemoryProposalCard {
 }
 
 export interface MemorySearchHit {
-  slug: string;
+  relPath: string;
+  track: 'long_term' | 'runtime';
+  workspaceId?: string;
   title: string;
-  path: string;
+  matchedHeading?: string;
   score: number;
   snippet: string;
-  layer?: MemoryLayer;
-  projectCwd?: string;
+  updatedAt?: string;
+}
+
+export interface MemoryTidyReport {
+  deduplicatedCandidates: number;
+  scannedFiles: number;
+  exactDuplicates: number;
+  similarDuplicates: number;
+  alreadyInTarget: number;
+  runtimeWarnings: string[];
+}
+
+export interface WorkspaceBootstrapStatus {
+  cwd: string;
+  title?: string;
+  wsKey: string;
+  profileRelPath: string;
+  boardReady: boolean;
+  scratchpadReady: boolean;
+  rulesReady: boolean;
+  rulesFilled: boolean;
+  profileFileReady: boolean;
+  profileReady: boolean;
+  pendingProfileProposal?: boolean;
+}
+
+export interface BootstrapStatus {
+  masterReady: boolean;
+  workspaces: WorkspaceBootstrapStatus[];
+}
+
+export interface ScheduleDeliveryRecord {
+  messageId?: string;
+  id?: string;
+  scheduledAt?: string;
+  deliveredAt?: string;
+  finishedAt?: string;
+  status?: string;
+  targetSessionId?: string;
+  trigger?: string;
+  error?: string;
+  summary?: string;
+  prompt?: string;
+}
+
+export interface ScheduleDeliveryHistoryResult {
+  id?: string;
+  records?: ScheduleDeliveryRecord[];
+  items?: ScheduleDeliveryRecord[];
+  nextBefore?: string;
+  earlierRecordsUnavailable?: boolean;
+  earlierRecordsPruned?: boolean;
+  retention?: { days?: number; maxRecords?: number; records?: number };
+}
+
+export interface MemoryContextPreview {
+  role: 'master' | 'worker';
+  sections: Array<{ title: string; content: string }>;
+  estimatedTokens: number;
 }
 
 export interface LongTermDirtyFile {
@@ -173,6 +235,7 @@ export interface WorkspaceProfileStatus {
   wsKey: string;
   profileRelPath: string;
   hasProfile: boolean;
+  hasTemplate?: boolean;
   updatedAt?: string;
 }
 
@@ -214,6 +277,7 @@ export interface SnapshotData {
   defaultCwd: string;
   workspaces?: WorkspaceSummary[];
   tasks: TaskView[];
+  nativeSchedules: NativeSchedule[];
   settings: AutopilotSettings;
   telemetry?: MasterTelemetrySummary;
   memory: {
@@ -254,7 +318,9 @@ export interface NativePendingItem {
   key: string;
 }
 
-export type WorkbenchTab = 'kanban' | 'memory';
+export type WorkbenchTab = 'kanban' | 'automation' | 'memory';
+
+export type CreateModalMode = 'running' | 'triage' | 'once' | 'recurring';
 
 export interface UndoToastState {
   id: number;
@@ -263,37 +329,12 @@ export interface UndoToastState {
   onUndo: () => Promise<void>;
 }
 
-export interface ScheduleCatalogItem {
-  id: string;
-  kind: 'after' | 'at' | 'every' | 'daily' | 'weekly' | 'cron' | 'rrule';
-  title: string;
-  prompt: string;
-  scheduledAt: string;
-  status: 'active' | 'paused' | 'ended';
-  createdAt?: string;
-  updatedAt?: string;
-  time?: string;
-  timeZone?: string;
-  weekdays?: number[];
-  everySeconds?: number;
-  afterSeconds?: number;
-  expression?: string;
-  rrule?: string;
-  executionActive?: boolean;
-  target: {
-    kind: string;
-    sessionId?: string;
-    create?: { cwd?: string };
-  };
-  lastDelivery?: {
-    scheduledAt: string;
-    deliveredAt: string;
-    targetSessionId: string;
-  };
+export type ScheduleCatalogItem = NativeSchedule & {
   isMasterTarget?: boolean;
+  cwd?: string;
   linkedTaskId?: string;
   linkedTaskTitle?: string;
-}
+};
 
 export interface SchedulesState {
   available: boolean;

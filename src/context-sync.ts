@@ -148,6 +148,16 @@ export class MasterContextSync {
     this.boardMaxCharsPerWorkspace = Math.max(400, deps.config?.boardMaxCharsPerWorkspace ?? DEFAULT_BOARD_MAX_CHARS);
   }
 
+  resetSession(): void {
+    this.resetVersion++;
+    this.needsFullSnapshot = true;
+    this.lastObservedEventCount = 0;
+    this.lastObservedCompactionCount = 0;
+    this.lastObservedUserTurns = 0;
+    this.pendingInjectedUserTurns = 0;
+    this.lastDelivered = undefined;
+  }
+
   private collectLongTermMemoryFiles(): Map<string, string> {
     const files = new Map<string, string>();
     const globalMd = this.deps.memory.dual.readGlobalStaticFiles();
@@ -159,14 +169,8 @@ export class MasterContextSync {
       files.set(profile.relPath, profile.content);
     }
 
-    const masterItems = this.deps.store.listLayerItems('master');
-    if (masterItems.length) {
-      files.set('legacy:master', masterItems.map((i) => `- ${i.content}`).join('\n'));
-    }
-    const allProjectItems = this.deps.store.listLayerItems('all-projects');
-    if (allProjectItems.length) {
-      files.set('legacy:all-projects', allProjectItems.map((i) => `- ${i.content}`).join('\n'));
-    }
+    const skills = renderBundledSkillsBlock(this.deps.store.readSettings());
+    if (skills) files.set('skill:autopilot-memory', skills);
     return files;
   }
 
@@ -325,7 +329,7 @@ export class MasterContextSync {
 
     const memoryFiles = this.collectLongTermMemoryFiles();
     const memoryBlock = this.buildMasterMemoryBlockWithProfiles();
-    const bundledSkillsBlock = renderBundledSkillsBlock(this.deps.store.readSettings().enabledSkills);
+    const bundledSkillsBlock = renderBundledSkillsBlock(this.deps.store.readSettings());
     const compiled = compileMasterContext({
       memoryBlock,
       bundledSkillsBlock,
@@ -347,7 +351,7 @@ export class MasterContextSync {
   /** Compiles a fresh, un-frozen Master context (used for previews, diagnostics, and full baseline snapshots). */
   compileLiveMasterContext(triggerSignals?: string[]) {
     const live = this.captureLiveState();
-    const bundledSkillsBlock = renderBundledSkillsBlock(live.settings.enabledSkills);
+    const bundledSkillsBlock = renderBundledSkillsBlock(live.settings);
     return compileMasterContext({
       memoryBlock: this.buildMasterMemoryBlockWithProfiles(),
       bundledSkillsBlock,
@@ -602,13 +606,11 @@ export class MasterContextSync {
     for (const [key, content] of currentFiles.entries()) {
       const h = sha256(content);
       if (baselineHashes.get(key) === h) continue;
-      const label = key.startsWith('legacy:') ? `正式记忆 (${key.slice(7)})` : key;
-      blocks.push(`#### ${label}（已更新）`, content);
+      blocks.push(`#### ${key}（已更新）`, content);
     }
     for (const key of baselineHashes.keys()) {
       if (!currentFiles.has(key)) {
-        const label = key.startsWith('legacy:') ? `正式记忆 (${key.slice(7)})` : key;
-        blocks.push(`- ${label}（已清空/移除）`);
+        blocks.push(key === 'skill:autopilot-memory' ? '- skill:autopilot-memory 已关闭，停止使用冻结前缀中的该技能。' : `- ${key}（已清空/移除）`);
       }
     }
     return blocks;

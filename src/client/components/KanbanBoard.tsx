@@ -1,22 +1,24 @@
 import { useMemo, useState } from 'react';
 import { clientStore, useAutopilotStore } from '../store.ts';
-import type { NativePendingItem } from '../types.ts';
+import type { DshSessionListStateLike, NativePendingItem } from '../types.ts';
+import { DshSelect, type DshSelectOption } from './DshPrimitives.tsx';
 import {
   FolderIcon,
   RefreshIcon,
   SearchIcon,
   SendIcon,
-  SlidersIcon,
   XIcon,
 } from './Icons.tsx';
-import { NativePendingCard, TaskCard } from './TaskCard.tsx';
-import { decodeModelKey, encodeModelKey, filterTasksForBoard, shortPath } from './helpers.ts';
+import { NativePendingCard, NativeScheduleCard, TaskCard } from './TaskCard.tsx';
+import { filterNativeSchedules, filterTasksForBoard, projectNativeSchedules, shortPath } from './helpers.ts';
 
 export function KanbanBoard({
+  sessions,
   nativePending,
   openSession,
 }: {
   nativePending: readonly NativePendingItem[];
+  sessions?: DshSessionListStateLike;
   openSession: (sessionId: string) => void;
 }) {
   const snapshot = useAutopilotStore((s) => s.snapshot);
@@ -28,37 +30,49 @@ export function KanbanBoard({
   const [captureText, setCaptureText] = useState('');
   const [sending, setSending] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
-  const [configOpen, setConfigOpen] = useState(false);
   const [nudgeFeedback, setNudgeFeedback] = useState<string | null>(null);
 
   const allTasks = snapshot?.tasks ?? [];
   const settings = snapshot?.settings;
   const autoSelectWorkspace = settings?.autoSelectWorkspace !== false;
 
+  const schedules = useMemo(() => snapshot ? projectNativeSchedules(snapshot, sessions) : [], [snapshot, sessions]);
+  const filteredSchedules = useMemo(() => filterNativeSchedules(schedules, selectedWorkspace, searchQuery),
+    [schedules, selectedWorkspace, searchQuery]);
+
   const workspaceOptions = useMemo(() => {
     const map = new Map<string, { path: string; label: string; count: number }>();
-    const add = (path?: string, title?: string) => {
+    const add = (path?: string, title?: string, count = 0) => {
       if (!path?.trim()) return;
       if (!map.has(path)) {
         map.set(path, {
           path,
           label: title && title !== path ? `${title} (${shortPath(path)})` : shortPath(path),
-          count: 0,
+          count,
         });
+      } else {
+        map.get(path)!.count += count;
       }
     };
     for (const w of snapshot?.workspaces ?? []) add(w.path, w.title);
     for (const w of catalog?.workspaces ?? []) add(w.path, w.title);
     if (settings?.defaultCwd) add(settings.defaultCwd);
-    for (const t of allTasks) add(t.cwd);
-    for (const t of allTasks) {
-      if (t.column !== 'done') {
-        const entry = map.get(t.cwd);
-        if (entry) entry.count += 1;
-      }
-    }
+    for (const { cwd } of schedules) add(cwd, undefined, 1);
+    for (const task of allTasks) add(task.cwd, undefined, task.column === 'done' ? 0 : 1);
     return [...map.values()];
-  }, [snapshot, catalog, settings, allTasks]);
+  }, [snapshot, catalog, settings, allTasks, schedules]);
+
+  const workspaceSelectOptions = useMemo<DshSelectOption[]>(() => {
+    const activeTotal = allTasks.filter((t) => t.column !== 'done').length + schedules.length;
+    return [
+      { value: 'all', label: `全部工作区 (${activeTotal})` },
+      ...workspaceOptions.map((ws) => ({
+        value: ws.path,
+        label: `${ws.label} (${ws.count})`,
+        description: ws.path,
+      })),
+    ];
+  }, [allTasks, schedules.length, workspaceOptions]);
 
   const filteredTasks = useMemo(
     () => filterTasksForBoard(allTasks, selectedWorkspace, searchQuery),
@@ -152,12 +166,6 @@ export function KanbanBoard({
     }
   };
 
-  const toggleDefaultSkill = (skillName: string) => {
-    const cur = settings?.enabledSkills ?? [];
-    const next = cur.includes(skillName) ? cur.filter((s) => s !== skillName) : [...cur, skillName];
-    void clientStore.patchSettings({ enabledSkills: next });
-  };
-
   return (
     <div className="ap-board-shell">
       {/* Option A Hero: Promoted Chief Assistant quick-dispatch composer */}
@@ -191,24 +199,17 @@ export function KanbanBoard({
 
         {captureError && <div className="ap-card-error-text">{captureError}</div>}
 
-        {/* Hermes-style Board Control Strip: BoardSwitcher + Search + Nudge + Collapsible Defaults */}
+        {/* Board Control Strip: DSH-native Workspace Selector + Search + Nudge */}
         <div className="ap-control-bar">
           <div className="ap-control-group">
-            <label className="ap-select-wrap" title="按工作区切换看板视图 (BoardSwitcher)">
-              <FolderIcon size={13} />
-              <select
-                className="ap-select ap-select-subtle"
-                value={selectedWorkspace}
-                onChange={(e) => clientStore.setSelectedWorkspace(e.target.value)}
-              >
-                <option value="all">全部工作区 ({allTasks.filter((t) => t.column !== 'done').length})</option>
-                {workspaceOptions.map((ws) => (
-                  <option key={ws.path} value={ws.path}>
-                    {ws.label} ({ws.count})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <DshSelect
+              variant="subtle"
+              ariaLabel="按工作区筛选看板"
+              leadingIcon={<FolderIcon size={13} />}
+              value={selectedWorkspace}
+              options={workspaceSelectOptions}
+              onChange={(val) => clientStore.setSelectedWorkspace(val)}
+            />
 
             <div className="ap-search-wrap">
               <SearchIcon size={13} />
@@ -243,167 +244,16 @@ export function KanbanBoard({
               <RefreshIcon size={13} />
               <span>{nudging ? '巡检中…' : '立即巡检'}</span>
             </button>
-            <button
-              type="button"
-              className={`ap-btn ap-btn-ghost ap-btn-sm${configOpen ? ' active' : ''}`}
-              onClick={() => setConfigOpen((v) => !v)}
-            >
-              <SlidersIcon size={13} />
-              <span>默认配置</span>
-            </button>
           </div>
         </div>
 
-        {/* Collapsible defaults drawer strip (keeps board clean when closed) */}
-        {configOpen && (
-          <div className="ap-defaults-panel">
-            <label className="ap-check-label">
-              <input
-                type="checkbox"
-                checked={autoSelectWorkspace}
-                onChange={(e) => void clientStore.patchSettings({ autoSelectWorkspace: e.target.checked })}
-              />
-              <span>默认工作区由总管自动选择</span>
-            </label>
-
-            {!autoSelectWorkspace && (
-              <label className="ap-inline-field">
-                <span>固定默认工作区</span>
-                <select
-                  className="ap-select"
-                  value={settings?.defaultCwd || snapshot?.defaultCwd || '~'}
-                  onChange={(e) => void clientStore.patchSettings({ defaultCwd: e.target.value })}
-                >
-                  {workspaceOptions.map((w) => (
-                    <option key={w.path} value={w.path}>
-                      {w.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-
-            <label className="ap-inline-field">
-              <span>总管模型</span>
-              <select
-                className="ap-select"
-                value={encodeModelKey(settings?.masterModel)}
-                onChange={(e) => {
-                  const spec = decodeModelKey(e.target.value) ?? null;
-                  void clientStore.patchSettings({ masterModel: spec });
-                }}
-              >
-                <option value="">跟随 DSH 全局</option>
-                {(catalog?.models?.groups ?? []).map((g) => (
-                  <optgroup key={g.id} label={g.name || g.id}>
-                    {g.models.map((m) => (
-                      <option key={`${g.id}/${m.id}`} value={`${g.id}/${m.id}`}>
-                        {g.id}/{m.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-            </label>
-
-            <label className="ap-inline-field">
-              <span>子任务默认模型</span>
-              <select
-                className="ap-select"
-                value={encodeModelKey(settings?.workerDefaultModel)}
-                onChange={(e) => {
-                  const spec = decodeModelKey(e.target.value) ?? null;
-                  void clientStore.patchSettings({ workerDefaultModel: spec });
-                }}
-              >
-                <option value="">跟随 DSH 全局</option>
-                {(catalog?.models?.groups ?? []).map((g) => (
-                  <optgroup key={g.id} label={g.name || g.id}>
-                    {g.models.map((m) => (
-                      <option key={`${g.id}/${m.id}`} value={`${g.id}/${m.id}`}>
-                        {g.id}/{m.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-            </label>
-
-            <label className="ap-inline-field">
-              <span>巡检分诊模型</span>
-              <select
-                className="ap-select"
-                value={encodeModelKey(settings?.triageModel)}
-                onChange={(e) => {
-                  const spec = decodeModelKey(e.target.value) ?? null;
-                  void clientStore.patchSettings({ triageModel: spec });
-                }}
-              >
-                <option value="">跟随子任务默认模型</option>
-                {(catalog?.models?.groups ?? []).map((g) => (
-                  <optgroup key={g.id} label={g.name || g.id}>
-                    {g.models.map((m) => (
-                      <option key={`${g.id}/${m.id}`} value={`${g.id}/${m.id}`}>
-                        {g.id}/{m.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-            </label>
-
-            <label className="ap-inline-field">
-              <span>记忆生成模型</span>
-              <select
-                className="ap-select"
-                value={encodeModelKey(settings?.memoryModel)}
-                onChange={(e) => {
-                  const spec = decodeModelKey(e.target.value) ?? null;
-                  void clientStore.patchSettings({ memoryModel: spec });
-                }}
-              >
-                <option value="">跟随巡检/子任务模型</option>
-                {(catalog?.models?.groups ?? []).map((g) => (
-                  <optgroup key={g.id} label={g.name || g.id}>
-                    {g.models.map((m) => (
-                      <option key={`${g.id}/${m.id}`} value={`${g.id}/${m.id}`}>
-                        {g.id}/{m.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
-            </label>
-
-            {catalog?.skills && catalog.skills.length > 0 && (
-              <div className="ap-inline-field">
-                <span>常用技能</span>
-                <div className="ap-pills">
-                  {catalog.skills.slice(0, 6).map((sk) => {
-                    const on = (settings?.enabledSkills ?? []).includes(sk.name);
-                    return (
-                      <button
-                        key={sk.name}
-                        type="button"
-                        className={`ap-btn ap-btn-sm${on ? ' ap-btn-primary' : ''}`}
-                        title={sk.description}
-                        onClick={() => toggleDefaultSkill(sk.name)}
-                      >
-                        {sk.name}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
       </div>
 
       {/* 5-Column Auto-Collapsing Kanban Grid */}
       <div className="ap-kanban">
         {columns.map((col) => {
-          const total = col.items.length + col.native.length;
+          const nativeSchedules = filteredSchedules.filter(({ item }) => col.key === (item.executionActive ? 'running' : 'later'));
+          const total = col.items.length + col.native.length + nativeSchedules.length;
           const collapsed = total === 0;
           return (
             <section
@@ -422,6 +272,9 @@ export function KanbanBoard({
               <div className="ap-col-body">
                 {col.items.map((t) => (
                   <TaskCard key={t.id} task={t} openSession={openSession} />
+                ))}
+                {nativeSchedules.map((schedule) => (
+                  <NativeScheduleCard key={schedule.item.id} schedule={schedule} openSession={openSession} />
                 ))}
                 {col.native.map((n) => (
                   <NativePendingCard key={n.sessionId} item={n} openSession={openSession} />

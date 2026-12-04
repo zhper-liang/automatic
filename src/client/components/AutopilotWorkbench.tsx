@@ -1,11 +1,19 @@
 import { useEffect, useMemo } from 'react';
 import { clientStore, useAutopilotStore } from '../store.ts';
 import type { DshGlobalSlotProps } from '../types.ts';
+import { AutomationView } from './AutomationView.tsx';
+import { DshSplitButton } from './DshPrimitives.tsx';
 import { ExternalLinkIcon, KanbanIcon, PlusIcon } from './Icons.tsx';
 import { KanbanBoard } from './KanbanBoard.tsx';
 import { MemoryHub } from './MemoryHub.tsx';
+import { ScheduleDetailDrawer } from './ScheduleDetailDrawer.tsx';
 import { TaskDrawer } from './TaskDrawer.tsx';
-import { collectNativePendingSessions } from './helpers.ts';
+import {
+  parseNativePendingKey,
+  parseSessionMetaKey,
+  selectNativePendingKey,
+  selectSessionMetaKey,
+} from './helpers.ts';
 
 export interface AutopilotWorkbenchProps extends DshGlobalSlotProps {
   openSession: (sessionId: string) => void;
@@ -17,18 +25,41 @@ export function AutopilotWorkbench({
   openSession,
 }: AutopilotWorkbenchProps) {
   const snapshot = useAutopilotStore((s) => s.snapshot);
-  const memoryLibrary = useAutopilotStore((s) => s.memoryLibrary);
+  const loadedProposalsCount = useAutopilotStore((s) => s.memoryLibrary.proposals.length);
+  const loadedActiveSchedulesCount = useAutopilotStore(
+    (s) => s.schedules.items.filter((i) => i.status === 'active').length,
+  );
   const loading = useAutopilotStore((s) => s.loading);
   const error = useAutopilotStore((s) => s.error);
   const activeTab = useAutopilotStore((s) => s.activeTab);
   const selectedTaskId = useAutopilotStore((s) => s.selectedTaskId);
+  const selectedScheduleId = useAutopilotStore((s) => s.selectedScheduleId);
 
-  const sessionList = useSessions ? useSessions((s) => s) : undefined;
-  const statusMap = useSessionStatus ? useSessionStatus((m) => m) : undefined;
+  const pendingKey = useSessionStatus ? useSessionStatus(selectNativePendingKey) : '';
+  const relevantSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (pendingKey) {
+      for (const row of pendingKey.split('\x1e')) {
+        const sid = row.split('\x1f')[0];
+        if (sid) ids.add(sid);
+      }
+    }
+    for (const sched of snapshot?.nativeSchedules ?? []) {
+      if (sched.target.kind === 'session') ids.add(sched.target.sessionId);
+      else if (sched.lastDelivery?.targetSessionId) ids.add(sched.lastDelivery.targetSessionId);
+    }
+    return [...ids].sort();
+  }, [pendingKey, snapshot?.nativeSchedules]);
+
+  const sessionMetaKey = useSessions
+    ? useSessions((s) => selectSessionMetaKey(s, relevantSessionIds))
+    : '';
+
+  const sessionList = useMemo(() => parseSessionMetaKey(sessionMetaKey), [sessionMetaKey]);
 
   const nativePending = useMemo(
-    () => collectNativePendingSessions(statusMap, sessionList, snapshot?.tasks ?? []),
-    [statusMap, sessionList, snapshot?.tasks],
+    () => parseNativePendingKey(pendingKey, snapshot?.tasks ?? [], sessionList?.byId),
+    [pendingKey, snapshot?.tasks, sessionList],
   );
 
   useEffect(() => {
@@ -36,10 +67,18 @@ export function AutopilotWorkbench({
   }, []);
 
   const pendingProposalsCount =
-    memoryLibrary.proposals.length ||
+    loadedProposalsCount ||
     snapshot?.memory.pendingProposalsCount ||
     snapshot?.memory.candidates.length ||
     0;
+
+  const activeAutomationsCount = useMemo(() => {
+    if (loadedActiveSchedulesCount > 0) return loadedActiveSchedulesCount;
+    const unbound = (snapshot?.nativeSchedules ?? []).filter((s) => s.status === 'active').length;
+    const bound = (snapshot?.tasks ?? []).filter((t) => t.schedule?.scheduleId && !t.schedule.paused && t.column !== 'done').length;
+    return unbound + bound;
+  }, [loadedActiveSchedulesCount, snapshot?.nativeSchedules, snapshot?.tasks]);
+
   const masterId = snapshot?.masterSessionId || 'autopilot-master';
   const telemetry = snapshot?.telemetry;
   const kvBadgeText = telemetry
@@ -68,7 +107,7 @@ export function AutopilotWorkbench({
       <header className="ap-header">
         <div className="ap-brand">
           <KanbanIcon size={16} />
-          <span className="ap-brand-title">看板</span>
+          <span className="ap-brand-title">看板（自动化任务）</span>
         </div>
 
         <nav className="ap-segmented" aria-label="Autopilot 视图切换">
@@ -78,6 +117,16 @@ export function AutopilotWorkbench({
             onClick={() => clientStore.setActiveTab('kanban')}
           >
             任务看板
+          </button>
+          <button
+            type="button"
+            className={`ap-seg-btn${activeTab === 'automation' ? ' active' : ''}`}
+            onClick={() => clientStore.setActiveTab('automation')}
+          >
+            自动化任务
+            {activeAutomationsCount > 0 && (
+              <span className="ap-count-pill">{activeAutomationsCount}</span>
+            )}
           </button>
           <button
             type="button"
@@ -113,14 +162,30 @@ export function AutopilotWorkbench({
             <ExternalLinkIcon size={13} />
             <span>总管对话</span>
           </button>
-          <button
-            type="button"
-            className="ap-btn ap-btn-primary"
-            onClick={() => clientStore.setCreateModalOpen(true)}
-          >
-            <PlusIcon size={13} />
-            <span>新建任务</span>
-          </button>
+          <DshSplitButton
+            label="新建"
+            icon={<PlusIcon size={13} />}
+            onClick={() =>
+              clientStore.setCreateModalOpen(true, activeTab === 'automation' ? 'once' : 'running')
+            }
+            menuItems={[
+              {
+                label: '手动创建看板任务',
+                description: '立即派发子会话或放入分诊列',
+                onClick: () => clientStore.setCreateModalOpen(true, 'running'),
+              },
+              {
+                label: '手动创建自动化 / 定时任务',
+                description: '设置一次性定时或周期调度规则',
+                onClick: () => clientStore.setCreateModalOpen(true, 'once'),
+              },
+              {
+                label: '在总管会话中创建',
+                description: '直接口头告诉总管助理自动排期与拆单',
+                onClick: () => openSession(masterId),
+              },
+            ]}
+          />
         </div>
       </header>
 
@@ -140,13 +205,21 @@ export function AutopilotWorkbench({
       )}
 
       {snapshot && activeTab === 'kanban' && (
-        <KanbanBoard nativePending={nativePending} openSession={openSession} />
+        <KanbanBoard sessions={sessionList} nativePending={nativePending} openSession={openSession} />
+      )}
+
+      {snapshot && activeTab === 'automation' && (
+        <AutomationView openSession={openSession} />
       )}
 
       {snapshot && activeTab === 'memory' && <MemoryHub />}
 
       {snapshot && selectedTaskId && (
         <TaskDrawer taskId={selectedTaskId} openSession={openSession} />
+      )}
+
+      {snapshot && selectedScheduleId && (
+        <ScheduleDetailDrawer scheduleId={selectedScheduleId} openSession={openSession} />
       )}
     </div>
   );

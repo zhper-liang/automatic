@@ -5,6 +5,7 @@ import { HeartbeatEngine } from './heartbeat.ts';
 import { EventInbox } from './inbox.ts';
 import { MemoryManager } from './memory.ts';
 import { SessionRouter } from './router.ts';
+import { listBundledSkillDefinitions, DEFAULT_BUNDLED_SKILL_NAME } from './skills.ts';
 import { AutopilotStore } from './store.ts';
 import { MasterTelemetry } from './telemetry.ts';
 import { buildAutopilotTools } from './tools.ts';
@@ -105,6 +106,46 @@ export function createAutopilot(ctx: DshContext, config: AutopilotConfig): Autop
 
   const extraDisposers: Disposer[] = [];
 
+  const mountMemorySkill = (scope: DshContext) => {
+    const registry = scope.skills;
+    if (!registry?.register) return;
+    const skill = listBundledSkillDefinitions().find(item => item.name === DEFAULT_BUNDLED_SKILL_NAME);
+    if (!skill) throw new Error('Missing bundled autopilot-memory skill');
+    const attach = () => {
+      let disposeSkill: Disposer | null = null;
+      const syncSkill = () => {
+        const enabled = store.readSettings().memorySkillEnabled !== false;
+        if (enabled && !disposeSkill) {
+          disposeSkill = registry.register!({
+            name: skill.name, description: skill.description, content: skill.content, whenToUse: skill.whenToUse,
+            path: skill.skillFilePath, source: 'bundled', resourceBase: { kind: 'directory', path: skill.dirPath },
+            invocation: { modelInvocable: true, userInvocable: true },
+          });
+        } else if (!enabled && disposeSkill) {
+          const prev = disposeSkill;
+          disposeSkill = null;
+          prev();
+        }
+      };
+      syncSkill();
+      const unsub = router.subscribe((ev) => {
+        if (ev.reason === 'settings') syncSkill();
+      });
+      return () => {
+        unsub();
+        if (disposeSkill) {
+          const prev = disposeSkill;
+          disposeSkill = null;
+          prev();
+        }
+      };
+    };
+    if (scope.effect) scope.effect(attach, 'dsh-autopilot.memorySkill()');
+    else extraDisposers.push(attach());
+  };
+  if (ctx.inject) ctx.inject(['skills'], mountMemorySkill);
+  else mountMemorySkill(ctx);
+
   if (typeof ctx.inject === 'function') {
     ctx.inject(['webServer'], (webCtx) => {
       if (!webCtx.webServer) return;
@@ -187,13 +228,7 @@ export function apply(ctx: DshContext, config: AutopilotConfig = { stateDir: '~/
   void settled
     .then(async () => {
       if (disposed) return;
-      const isLive = Boolean(ctx.agents.get(autopilot.router.masterSessionId));
-      const persistence = ctx.get?.('sessionPersistence') as { stat?(sessionId: string): Promise<unknown> } | undefined;
-      const isPersisted =
-        isLive || Boolean(await persistence?.stat?.(autopilot.router.masterSessionId).catch(() => undefined));
-      if (!isPersisted) {
-        await autopilot.router.ensureMaster();
-      }
+      await autopilot.router.runBootstrap({ ensureMaster: true, generateMissingProfiles: false });
     })
     .catch((error) => {
       ctx.logger?.warn?.('[dsh-autopilot] failed to initialize master session on startup:', error);
@@ -204,7 +239,14 @@ export * from './types.ts';
 export { AutopilotBridge, checkRequestTrust } from './bridge.ts';
 export { AutopilotStore, normalizeProjectCwd, projectKeyForCwd } from './store.ts';
 export { FileMemoCache, atomicWriteFile, withFileLock } from './filememo.ts';
-export { DualMemoryStore, validateBoardFrontmatter, projectBoardMetadata } from './dual-memory.ts';
+export {
+  DualMemoryStore,
+  validateBoardFrontmatter,
+  projectBoardMetadata,
+  TEMPLATE_MARKER,
+  isTemplatePlaceholder,
+  stripTemplateMarker,
+} from './dual-memory.ts';
 export { EventInbox } from './inbox.ts';
 export { MemoryManager, MEMORY_SOFT_PRIOR_DISCLAIMER } from './memory.ts';
 export { SessionRouter, projectTaskView, extractTurns } from './router.ts';
@@ -220,7 +262,7 @@ export {
 } from './prompts.ts';
 export { HeartbeatEngine } from './heartbeat.ts';
 export { MasterContextSync } from './context-sync.ts';
-export { DEFAULT_BUNDLED_SKILL_NAME, DEFAULT_ENABLED_SKILLS, listBundledSkills, renderBundledSkillsBlock } from './skills.ts';
+export { DEFAULT_BUNDLED_SKILL_NAME, DEFAULT_ENABLED_SKILLS, listBundledSkills, listBundledSkillDefinitions, resolveEffectiveSkills, renderBundledSkillsBlock } from './skills.ts';
 export {
   TriageCoordinator,
   TRIAGE_SESSION_PREFIX,

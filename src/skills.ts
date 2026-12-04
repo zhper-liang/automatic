@@ -57,9 +57,9 @@ function parseFrontmatter(raw: string): { meta: Record<string, string>; body: st
 }
 
 /** Lists all skills bundled inside the dsh-autopilot package (`skills/<name>/SKILL.md`). */
-export function listBundledSkills(): BundledSkillInfo[] {
+export function listBundledSkillDefinitions(): Array<BundledSkillInfo & { content: string; whenToUse: string }> {
   if (!existsSync(BUNDLED_SKILLS_ROOT)) return [];
-  const out: BundledSkillInfo[] = [];
+  const out = [];
   for (const entry of readdirSync(BUNDLED_SKILLS_ROOT, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
   )) {
@@ -73,6 +73,8 @@ export function listBundledSkills(): BundledSkillInfo[] {
       name: parsed.meta.name || entry.name,
       description: parsed.meta.description || `Bundled dsh-autopilot skill: ${entry.name}`,
       source: 'bundled:dsh-autopilot',
+      content: parsed.body,
+      whenToUse: parsed.meta.whenToUse || parsed.meta.description || entry.name,
       dirPath,
       skillFilePath,
     });
@@ -80,29 +82,31 @@ export function listBundledSkills(): BundledSkillInfo[] {
   return out;
 }
 
-/**
- * Renders the Markdown instructions for any enabled bundled skills so Master & Worker
- * work out-of-the-box without requiring manual symlinks into DSH's global skills folder.
- */
-export function renderBundledSkillsBlock(enabledSkills?: readonly string[]): string {
-  if (!enabledSkills?.length) return '';
-  const wanted = new Set(enabledSkills.map((s) => s.trim()).filter(Boolean));
-  if (!wanted.size) return '';
+export function listBundledSkills(): BundledSkillInfo[] {
+  return listBundledSkillDefinitions().map(({ content, whenToUse, ...summary }) => summary);
+}
 
-  const blocks: string[] = [];
-  for (const info of listBundledSkills()) {
-    if (!wanted.has(info.name)) continue;
-    const raw = skillCache.readText(info.skillFilePath);
-    if (!raw) continue;
-    const parsed = skillCache.readParsed(info.skillFilePath, 'bundled-skill-v1', parseFrontmatter) ?? parseFrontmatter(raw);
-    blocks.push(
-      [
-        `### 内置技能：${info.name}`,
-        `> 技能目录：\`${info.dirPath}\`（模板位于 \`templates/\`，正反例见 \`examples.md\`，按需用原生读文件工具查看）`,
-        '',
-        parsed.body,
-      ].join('\n'),
-    );
-  }
-  return blocks.join('\n\n').trim();
+interface SkillSettings {
+  enabledSkills?: readonly string[];
+  memorySkillEnabled?: boolean;
+}
+
+export function resolveEffectiveSkills(settings: SkillSettings): string[] {
+  const names = new Set(settings.enabledSkills?.map(name => name.trim()).filter(Boolean));
+  if (settings.memorySkillEnabled === false) names.delete(DEFAULT_BUNDLED_SKILL_NAME);
+  else names.add(DEFAULT_BUNDLED_SKILL_NAME);
+  return [...names];
+}
+
+export function renderBundledSkillsBlock(settings: SkillSettings | readonly string[] = {}): string {
+  const wanted = resolveEffectiveSkills(Array.isArray(settings) ? { enabledSkills: settings } : settings as SkillSettings);
+  return listBundledSkillDefinitions()
+    .filter(skill => wanted.includes(skill.name))
+    .map(skill => [
+      `### 内置技能：${skill.name}`,
+      `> 技能目录：\`${skill.dirPath}\`（模板位于 \`templates/\`，正反例见 \`examples.md\`）`,
+      '',
+      skill.content,
+    ].join('\n'))
+    .join('\n\n');
 }

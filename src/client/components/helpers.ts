@@ -3,19 +3,81 @@ import type {
   DshSessionUiStatusLike,
   ModelSelectionSpec,
   NativePendingItem,
-  ScheduleCatalogItem,
+  SnapshotData,
   TaskView,
 } from '../types.ts';
 
-export const WEEKDAY_LABELS = [
-  { num: 1, label: '一' },
-  { num: 2, label: '二' },
-  { num: 3, label: '三' },
-  { num: 4, label: '四' },
-  { num: 5, label: '五' },
-  { num: 6, label: '六' },
-  { num: 7, label: '日' },
-] as const;
+import { formatRelativeScheduleTime, formatScheduleRule, WEEKDAY_LABELS } from '../../schedule.ts';
+export { formatRelativeScheduleTime, formatScheduleRule, WEEKDAY_LABELS };
+
+/**
+ * Pure primitive selector for `useSessionStatus`: returns a stable string signature of ONLY
+ * sessions with active `pendingInteraction`. While normal sessions stream tokens, this string
+ * stays identical (`Object.is === true`), preventing downstream React re-renders.
+ */
+export function selectNativePendingKey(
+  statusMap: ReadonlyMap<string, DshSessionUiStatusLike> | undefined,
+): string {
+  if (!statusMap || typeof statusMap.entries !== 'function') return '';
+  let sig = '';
+  for (const [sessionId, status] of statusMap.entries()) {
+    const p = status?.pendingInteraction;
+    if (!p) continue;
+    if (sessionId.startsWith('autopilot-triage-') || sessionId.startsWith('autopilot-distill-')) continue;
+    sig += `${sessionId}\x1f${p.kind || 'interaction'}\x1f${p.key}\x1e`;
+  }
+  return sig;
+}
+
+export function parseNativePendingKey(
+  pendingKey: string,
+  tasks: readonly TaskView[],
+  sessionById?: Record<string, { title?: string; displayTitle?: string; cwd?: string }>,
+): NativePendingItem[] {
+  if (!pendingKey) return [];
+  const handledTaskSessions = new Set(
+    tasks.filter((t) => t.column === 'needs_you' || t.column === 'done').map((t) => t.sessionId),
+  );
+  const out: NativePendingItem[] = [];
+  for (const row of pendingKey.split('\x1e')) {
+    if (!row) continue;
+    const [sessionId = '', kind = 'interaction', key = ''] = row.split('\x1f');
+    if (!sessionId || handledTaskSessions.has(sessionId)) continue;
+    const summary = sessionById?.[sessionId];
+    const title = summary?.displayTitle || summary?.title || sessionId;
+    out.push({ sessionId, title, cwd: summary?.cwd, kind, key });
+  }
+  return out;
+}
+
+export function selectSessionMetaKey(
+  state: DshSessionListStateLike | undefined,
+  ids: readonly string[],
+): string {
+  const byId = state?.byId;
+  if (!byId || ids.length === 0) return '';
+  let out = '';
+  for (const id of ids) {
+    const info = byId[id];
+    if (!info) continue;
+    out += `${id}\x1f${info.displayTitle || info.title || ''}\x1f${info.cwd || ''}\x1e`;
+  }
+  return out;
+}
+
+export function parseSessionMetaKey(
+  metaKey: string,
+): DshSessionListStateLike | undefined {
+  if (!metaKey) return undefined;
+  const byId: Record<string, { id: string; title?: string; displayTitle?: string; cwd?: string }> = {};
+  for (const row of metaKey.split('\x1e')) {
+    if (!row) continue;
+    const [id = '', title = '', cwd = ''] = row.split('\x1f');
+    if (!id) continue;
+    byId[id] = { id, ...(title ? { displayTitle: title, title } : {}), ...(cwd ? { cwd } : {}) };
+  }
+  return { byId };
+}
 
 export function collectNativePendingSessions(
   statusMap: ReadonlyMap<string, DshSessionUiStatusLike> | undefined,
@@ -106,7 +168,7 @@ export function formatCompactTime(iso?: string): string {
 
 export function formatTaskStatusLabel(task: TaskView): string {
   if (task.lastError) return '出错';
-  if (task.running) return '运行中';
+  if (task.running || (task.column === 'running' && task.schedule?.executionActive)) return '运行中';
   if (task.column === 'triage') return '待完善';
   if (task.column === 'done') return '已完成';
   if (task.column === 'later') {
@@ -132,34 +194,29 @@ export function nativePendingLabel(kind: string): string {
   return `等待交互 (${kind})`;
 }
 
-export function formatScheduleRule(item: ScheduleCatalogItem): string {
-  const shortTime = item.time ? item.time.slice(0, 5) : '';
-  switch (item.kind) {
-    case 'daily':
-      return `每天 ${shortTime}`;
-    case 'weekly': {
-      const days = (item.weekdays ?? [])
-        .map((d) => WEEKDAY_LABELS.find((w) => w.num === d)?.label ?? String(d))
-        .join('、');
-      return `每周${days} ${shortTime}`;
-    }
-    case 'every': {
-      const mins = Math.round((item.everySeconds ?? 60) / 60);
-      return `每 ${mins >= 1 ? `${mins} 分钟` : `${item.everySeconds} 秒`}`;
-    }
-    case 'after': {
-      const mins = Math.round((item.afterSeconds ?? 60) / 60);
-      return `${mins >= 1 ? `${mins} 分钟后` : `${item.afterSeconds} 秒后`}`;
-    }
-    case 'at':
-      return '一次性定时';
-    case 'cron':
-      return `Cron: ${item.expression || ''}`;
-    case 'rrule':
-      return 'RRULE';
-    default:
-      return item.kind;
-  }
+export function projectNativeSchedules(
+  snapshot: Pick<SnapshotData, 'tasks' | 'masterSessionId' | 'masterCwd' | 'nativeSchedules' | 'defaultCwd'>,
+  sessions?: DshSessionListStateLike,
+) {
+  const taskCwds = new Map(snapshot.tasks.map((task) => [task.sessionId, task.cwd]));
+  if (snapshot.masterCwd) taskCwds.set(snapshot.masterSessionId, snapshot.masterCwd);
+  return snapshot.nativeSchedules.map((item) => {
+    const sessionId = item.target.kind === 'session' ? item.target.sessionId : item.lastDelivery?.targetSessionId;
+    const cwd = item.target.kind === 'session'
+      ? sessions?.byId?.[item.target.sessionId]?.cwd ?? taskCwds.get(item.target.sessionId)
+      : item.target.create.cwd ?? snapshot.defaultCwd;
+    return { item, cwd, sessionId };
+  });
+}
+
+export type NativeScheduleView = ReturnType<typeof projectNativeSchedules>[number];
+
+export function filterNativeSchedules(schedules: NativeScheduleView[], workspace: string, query: string) {
+  const text = query.trim().toLowerCase();
+  return schedules.filter(({ item, cwd }) =>
+    (workspace === 'all' || cwd === workspace) &&
+    [item.title, item.prompt, cwd, formatScheduleRule(item)].some((value) => value?.toLowerCase().includes(text)),
+  );
 }
 
 export function buildRecurringTimingPayload(input: {
@@ -342,12 +399,27 @@ export function hideMasterSidebarRow(anchor: SidebarElementLike | null, masterCw
   syncWorkspaceGroup();
 
   let observer: MutationObserver | undefined;
+  let rafId: number | undefined;
   if (typeof MutationObserver === 'function' && row.parentElement && 'nodeType' in (row.parentElement as object)) {
-    observer = new MutationObserver(() => syncWorkspaceGroup());
+    observer = new MutationObserver(() => {
+      if (typeof requestAnimationFrame === 'function') {
+        if (rafId !== undefined) return;
+        rafId = requestAnimationFrame(() => {
+          rafId = undefined;
+          syncWorkspaceGroup();
+        });
+      } else {
+        syncWorkspaceGroup();
+      }
+    });
     observer.observe(row.parentElement as unknown as Node, { childList: true });
   }
 
   return () => {
+    if (rafId !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId);
+      rafId = undefined;
+    }
     observer?.disconnect();
     row.removeAttribute(HIDDEN_MASTER_ROW_ATTR);
     if (!hasOtherHiddenSiblings(row)) {

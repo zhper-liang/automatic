@@ -11,15 +11,19 @@ import {
   formatTriageEscalation,
 } from './prompts.ts';
 import { isOpenTask, normalizeProjectCwd, projectKeyForCwd, type AutopilotStore } from './store.ts';
-import { renderBundledSkillsBlock } from './skills.ts';
+import { formatScheduleRule, isOneShotSchedule } from './schedule.ts';
+import { commitDistillCursor, pendingJournals } from './session-journal.ts';
+import { renderBundledSkillsBlock, resolveEffectiveSkills } from './skills.ts';
 import { MasterTelemetry } from './telemetry.ts';
 import { DISTILL_SESSION_PREFIX, isDistillSessionId, isTriageSessionId, TriageCoordinator } from './triage.ts';
 import type {
+  BootstrapStatus,
   CompiledMasterContext,
   Disposer,
   DshAgent,
   DshContext,
   DshPromptMode,
+  DshScheduleService,
   DshSessionEvent,
   DshToolSpec,
   InboxEvent,
@@ -27,6 +31,7 @@ import type {
   MasterContextSyncConfig,
   MasterContextSyncResult,
   MasterTelemetrySnapshot,
+  MasterTelemetrySummary,
   ModelSelectionSpec,
   SnoozeAction,
   Task,
@@ -171,7 +176,7 @@ export interface RouterOptions {
   defaultCwd: string;
   wakeMasterOnWorkerDone?: boolean;
   now: () => Date;
-  toolsFor: (role: 'master' | 'worker' | 'triage' | 'distill', task?: Task, sessionId?: string) => DshToolSpec[];
+  toolsFor: (role: 'master' | 'worker' | 'triage' | 'distill' | 'consolidate', task?: Task, sessionId?: string) => DshToolSpec[];
 }
 
 /**
@@ -183,7 +188,9 @@ export class SessionRouter {
   private readonly telemetry: MasterTelemetry;
   private readonly contextSync: MasterContextSync;
   private readonly triage = new TriageCoordinator();
-  private readonly activeDistillSessions = new Set<string>();
+  private readonly claimedJournals = new Set<string>();
+  private readonly distillCompletions = new Map<string, (success: boolean) => void>();
+  private readonly activeDistillSessions = new Map<string, 'distill' | 'consolidate'>();
   private readonly agentDisposers = new Map<string, Disposer[]>();
   private readonly lifecycleDisposers: Disposer[] = [];
   private readonly lastReportedTurnCount = new Map<string, number>();
@@ -244,16 +251,20 @@ export class SessionRouter {
         }
       }),
       ctx.on('agent/disposed', ({ agent }) => {
+        this.finishDistill(agent.id, false);
         const interrupted = this.triage.failRun(agent.id);
         if (interrupted) this.options.inbox.release(interrupted.batch);
         const wasManaged = this.agentDisposers.has(agent.id);
         this.releaseAgent(agent.id);
+        if (agent.id === this.masterSessionId) this.contextSync.resetSession();
         if (interrupted || wasManaged) {
           this.notifyExternalChange('agent-disposed');
         }
       }),
       ctx.on('agent/status', ({ agent, status }) => {
+        const managed = this.isManagedSessionId(agent.id);
         if (status === 'running') {
+          if (!managed) return;
           this.structuredReportedSessions.delete(agent.id);
           this.erroredInCurrentRun.delete(agent.id);
           if (agent.id === this.masterSessionId) {
@@ -266,6 +277,7 @@ export class SessionRouter {
           return;
         }
         if (status === 'idle') {
+          if (!managed) return;
           void this.onAgentIdle(agent).catch((error) => {
             ctx.logger?.warn?.('[dsh-autopilot] idle handler failed:', error);
           });
@@ -294,7 +306,7 @@ export class SessionRouter {
       this.options.inbox.release(run.batch);
       void this.cleanupTriageSession(run.sessionId);
     }
-    for (const sessionId of [...this.activeDistillSessions]) {
+    for (const sessionId of [...this.activeDistillSessions.keys()]) {
       this.activeDistillSessions.delete(sessionId);
       void this.cleanupTriageSession(sessionId);
     }
@@ -304,6 +316,28 @@ export class SessionRouter {
   }
 
   /* --------------------------- Task Projections --------------------------- */
+
+  private isManagedSessionId(sessionId: string): boolean {
+    return (
+      sessionId === this.masterSessionId ||
+      this.agentDisposers.has(sessionId) ||
+      isTriageSessionId(sessionId) ||
+      isDistillSessionId(sessionId) ||
+      Boolean(this.options.store.getTaskBySession(sessionId))
+    );
+  }
+
+  getOptionalScheduleService(override?: DshScheduleService): DshScheduleService | undefined {
+    if (override) return override;
+    const { ctx } = this.options;
+    const fromGet = ctx.get?.('schedule') as DshScheduleService | undefined;
+    if (fromGet !== undefined) return fromGet;
+    try {
+      return ctx.schedule;
+    } catch {
+      return undefined;
+    }
+  }
 
   isSessionRunning(sessionId: string): boolean {
     return this.options.ctx.agents.get(sessionId)?.status === 'running';
@@ -380,6 +414,11 @@ export class SessionRouter {
     return this.telemetry.snapshot();
   }
 
+  /** Fast O(1) summary read for `/snapshot` — avoids copying long Master session event arrays on every poll. */
+  getMasterTelemetrySummary(): MasterTelemetrySummary {
+    return this.telemetry.summary();
+  }
+
   listTaskViews(filter?: { status?: TaskStatus | 'open' }): TaskView[] {
     const nowMs = this.options.now().getTime();
     return this.options.store.listTasks(filter).map((task) => {
@@ -395,12 +434,12 @@ export class SessionRouter {
     return projectTaskView(task, live?.status === 'running', this.options.now().getTime());
   }
 
-  /** Projects live `tasks.json` + running state into an existing workspace `board.md` YAML header (0-token, no-op if absent/unchanged). */
+  /** Projects live `tasks.json` + running state into the workspace `board.md` YAML header, creating the board on first use. */
   syncWorkspaceBoard(cwd: string): boolean {
-    if (!cwd?.trim()) return false;
+    if (!cwd.trim()) throw new Error('Workspace directory required');
     const norm = normalizeProjectCwd(cwd);
     const matched = this.listTaskViews({ status: 'open' }).filter((t) => normalizeProjectCwd(t.cwd) === norm);
-    return this.options.memory.syncWorkspaceBoardHeader(norm, matched);
+    return this.options.memory.ensureWorkspaceBoard(norm, matched);
   }
 
   /** Writes Agent narrative sections to `board.md` while injecting the authoritative YAML header from `tasks.json`. */
@@ -408,6 +447,101 @@ export class SessionRouter {
     const norm = normalizeProjectCwd(cwd);
     const matched = this.listTaskViews({ status: 'open' }).filter((t) => normalizeProjectCwd(t.cwd) === norm);
     return this.options.memory.writeWorkspaceBoardNarrative(norm, narrativeBody, matched);
+  }
+
+  private getOptionalSessionPersistence(): DshContext['sessionPersistence'] {
+    const { ctx } = this.options;
+    const fromGet = ctx.get?.('sessionPersistence') as DshContext['sessionPersistence'] | undefined;
+    if (fromGet !== undefined) return fromGet;
+    try {
+      return ctx.sessionPersistence;
+    } catch {
+      // Cordis 4 throws when accessing un-injected service properties directly on ctx.
+      return undefined;
+    }
+  }
+
+  async getBootstrapStatus(): Promise<BootstrapStatus> {
+    const { ctx } = this.options;
+    const persistence = this.getOptionalSessionPersistence();
+    const masterReady = Boolean(ctx.agents.get(this.masterSessionId) || await persistence?.stat?.(this.masterSessionId));
+    const pendingTargets = new Set(this.options.memory.listProposals('pending').map((p) => p.suggestedTarget));
+    const workspaces = this.listWorkspaceProfileStatuses().map((ws) => {
+      const scaffold = this.options.memory.dual.getWorkspaceScaffoldStatus(ws.wsKey);
+      return {
+        cwd: ws.path,
+        ...(ws.title ? { title: ws.title } : {}),
+        wsKey: ws.wsKey,
+        profileRelPath: ws.profileRelPath,
+        boardReady: scaffold.boardReady,
+        scratchpadReady: scaffold.scratchpadReady,
+        rulesReady: scaffold.rulesReady,
+        rulesFilled: scaffold.rulesFilled,
+        profileFileReady: scaffold.profileFileReady,
+        profileReady: scaffold.profileFilled,
+        pendingProfileProposal: pendingTargets.has(ws.profileRelPath),
+      };
+    });
+    return { masterReady, workspaces };
+  }
+
+  async runBootstrap(options: { generateMissingProfiles: boolean; ensureMaster: boolean }): Promise<BootstrapStatus> {
+    const openTasks = this.listTaskViews({ status: 'open' });
+    const profileStatuses = this.listWorkspaceProfileStatuses();
+    this.options.memory.ensureWorkspaceScaffold(
+      profileStatuses.map((ws) => {
+        const norm = normalizeProjectCwd(ws.path);
+        return {
+          cwd: norm,
+          openTasks: openTasks.filter((t) => normalizeProjectCwd(t.cwd) === norm),
+        };
+      }),
+    );
+    if (options.generateMissingProfiles) {
+      const pendingTargets = new Set(this.options.memory.listProposals('pending').map((p) => p.suggestedTarget));
+      const allOpen = this.options.store.listTasks({ status: 'open' });
+      for (const ws of profileStatuses) {
+        if (ws.hasProfile) continue;
+        const proposed = pendingTargets.has(ws.profileRelPath);
+        const running = allOpen.some(
+          (t) => normalizeProjectCwd(t.cwd) === normalizeProjectCwd(ws.path) && t.description?.includes(ws.profileRelPath),
+        );
+        if (!proposed && !running) await this.requestWorkspaceProfileProposal(ws.path);
+      }
+    }
+    const status = await this.getBootstrapStatus();
+    if (options.ensureMaster && !status.masterReady) {
+      await this.ensureMaster();
+      status.masterReady = true;
+    }
+    return status;
+  }
+
+  private workerPrompt(task: Task): string {
+    const settings = this.options.store.readSettings();
+    const enabledSkills = resolveEffectiveSkills({ ...settings, enabledSkills: [...settings.enabledSkills ?? [], ...task.skills ?? []] });
+    const memory = this.options.memory.buildContextMemoryBlock('worker', task.cwd);
+    return buildWorkerPrompt({ ...task, skills: enabledSkills }, memory, renderBundledSkillsBlock({ ...settings, enabledSkills }));
+  }
+
+  contextPreview(role: 'master' | 'worker', cwd?: string) {
+    const sections = [];
+    if (role === 'master') {
+      const events = this.options.ctx.agents.get(this.masterSessionId)?.session.snapshotEvents();
+      sections.push({ title: '总管冻结前缀', content: this.contextSync.getFrozenSystemPrompt(events).text },
+        { title: '总管实时面板', content: this.contextSync.prepareTailUpdate({ events, forceFull: true }).result.text });
+    } else {
+      const path = normalizeProjectCwd(cwd || this.defaultCwd);
+      const tasks = this.options.store.listTasks().filter(t => normalizeProjectCwd(t.cwd) === path);
+      for (const task of tasks) sections.push({ title: task.title, content: this.workerPrompt(task) });
+      if (!tasks.length) {
+        const task: Task = { id: 'preview', title: '工作区预览', sessionId: 'preview', cwd: path, status: 'active', summary: '工作区预览',
+          createdAt: this.options.now().toISOString(), updatedAt: this.options.now().toISOString() };
+        sections.push({ title: '新任务预览', content: this.workerPrompt(task) });
+      }
+    }
+    const estimatedTokens = sections.reduce((n, section) => n + Math.ceil(Buffer.byteLength(section.content) / 4), 0);
+    return { role, sections, estimatedTokens };
   }
 
   listWorkspaceProfileStatuses(): WorkspaceProfileStatus[] {
@@ -421,6 +555,7 @@ export class SessionRouter {
         wsKey,
         profileRelPath: st.relPath,
         hasProfile: st.hasProfile,
+        hasTemplate: st.hasTemplate,
         ...(st.updatedAt ? { updatedAt: st.updatedAt } : {}),
       };
     });
@@ -464,65 +599,88 @@ export class SessionRouter {
     sources: Array<{ sessionId: string; title: string; cwd?: string; turns: TranscriptTurn[] }>,
     options?: { model?: ModelSelectionSpec },
   ): Promise<{ sessionId: string; sessionIds: string[]; sessionsChecked: number; model?: ModelSelectionSpec }> {
-    const settings = this.options.store.readSettings();
-    const model =
-      options?.model ??
-      settings.memoryModel ??
-      this.options.memoryModel ??
-      settings.triageModel ??
-      this.options.triageModel ??
-      settings.workerDefaultModel;
-    const batches: string[][] = [];
-    let blocks: string[] = [];
-    let chars = 0;
-    let sessionsChecked = 0;
-    for (const src of sources) {
-      const recent = src.turns.slice(-12);
-      if (!recent.length) continue;
-      const rawHeading = `### 会话：${src.title} (session=${src.sessionId}${src.cwd ? `, cwd=${src.cwd}` : ''})`;
-      const heading = rawHeading.slice(0, Math.min(rawHeading.length, 240));
-      const rawBody = recent.map((t) => `[${t.role}] ${t.text.slice(0, 800)}`).join('\n');
-      const maxBody = Math.max(0, DISTILL_TRANSCRIPT_MAX_CHARS - heading.length - 1);
-      const body = rawBody.length > maxBody ? rawBody.slice(0, maxBody) : rawBody;
-      const block = `${heading}\n${body}`;
-      if (blocks.length && chars + block.length > DISTILL_TRANSCRIPT_MAX_CHARS) {
-        batches.push(blocks);
-        blocks = [];
-        chars = 0;
-      }
-      blocks.push(block);
-      chars += block.length + 2;
-      sessionsChecked += 1;
-    }
-    if (!blocks.length) throw new Error('No session turns to distill');
-    batches.push(blocks);
-
+    const model = this.memoryModel(options?.model);
     const sessionIds: string[] = [];
+    let sessionsChecked = 0;
     try {
-      for (const batch of batches) {
-        sessionIds.push(await this.launchDistillSession(batch, model));
+      for (const source of sources) {
+        if (!source.turns.length) continue;
+        sessionIds.push(...await this.launchJournalBatches(source, model));
+        sessionsChecked++;
       }
     } catch (error) {
-      for (const id of sessionIds) {
-        this.activeDistillSessions.delete(id);
-        await this.cleanupTriageSession(id);
-      }
+      await this.cancelDistillSessions(sessionIds);
       throw error;
     }
-    return { sessionIds, sessionId: sessionIds[0]!, sessionsChecked, ...(model ? { model } : {}) };
+    if (!sessionIds.length) throw new Error('No session turns to distill');
+    return { sessionIds, sessionId: sessionIds[0]!, sessionsChecked, model };
   }
 
-  private async launchDistillSession(blocks: string[], model?: ModelSelectionSpec): Promise<string> {
+  private memoryModel(override?: ModelSelectionSpec) {
+    const settings = this.options.store.readSettings();
+    return override ?? settings.memoryModel ?? this.options.memoryModel ?? settings.triageModel ??
+      this.options.triageModel ?? settings.workerDefaultModel;
+  }
+
+  private async cancelDistillSessions(sessionIds: string[]) {
+    for (const id of sessionIds) {
+      this.finishDistill(id, false);
+      await this.cleanupTriageSession(id);
+    }
+  }
+
+  private async launchJournalBatches(
+    source: { sessionId: string; title: string; turns: TranscriptTurn[] }, model?: ModelSelectionSpec,
+    receipts?: { completed: number[]; record(index: number, count: number): void; release(): void },
+  ): Promise<string[]> {
+    const heading = `### ${source.title} (session=${source.sessionId})`;
+    const body = source.turns.map(turn => `[${turn.role}] ${turn.text}`).join('\n');
+    const count = Math.ceil(body.length / DISTILL_TRANSCRIPT_MAX_CHARS);
+    const completed = new Set(receipts?.completed);
+    let remaining = count - completed.size;
+    const sessions: string[] = [];
+    try {
+      for (let offset = 0; offset < body.length; offset += DISTILL_TRANSCRIPT_MAX_CHARS) {
+        const index = offset / DISTILL_TRANSCRIPT_MAX_CHARS;
+        if (completed.has(index)) continue;
+        const complete = (success: boolean) => {
+          if (success) receipts?.record(index, count);
+          if (--remaining === 0) receipts?.release();
+        };
+        const block = heading + '\n' + body.slice(offset, offset + DISTILL_TRANSCRIPT_MAX_CHARS);
+        sessions.push(await this.launchDistillSession([block], model, undefined, complete));
+      }
+    } catch (error) {
+      await this.cancelDistillSessions(sessions);
+      throw error;
+    }
+    return sessions;
+  }
+
+  async consolidateMemories() {
+    const memory = this.options.memory;
+    const blocks = memory.listMarkdownIndex().filter(file => file.track === 'long_term').map(file => {
+      const markdown = memory.readMarkdownFile(file.relPath);
+      if (!markdown) throw new Error(`File disappeared: ${file.relPath}`);
+      return `### ${file.relPath}\n${markdown.content}`;
+    });
+    const model = this.memoryModel();
+    return { sessionId: await this.launchDistillSession(blocks, model, '请整理下列长期记忆中重复或分散的片段。对每个改进建议调用 autopilot_memory_propose，使用 replace_section，填写已有目标章节和证据。没有可整理内容时回复 NO_PROPOSALS。') };
+  }
+
+  private async launchDistillSession(blocks: string[], model?: ModelSelectionSpec, instruction?: string,
+    onComplete?: (success: boolean) => void): Promise<string> {
     const sessionId = `${DISTILL_SESSION_PREFIX}${randomUUID().slice(0, 8)}`;
-    this.activeDistillSessions.add(sessionId);
+    this.activeDistillSessions.set(sessionId, instruction ? 'consolidate' : 'distill');
+    if (onComplete) this.distillCompletions.set(sessionId, onComplete);
     const prompt = [
-      `请从以下 ${blocks.length} 个会话的近期记录中提炼值得长期沉淀的偏好、规范或经验，并通过 \`autopilot_memory_propose\` 写入候选区待用户审阅（若无值得沉淀内容请回复 \`NO_PROPOSALS\`）：`,
+      instruction ?? `请从以下 ${blocks.length} 个会话的近期记录中提炼值得长期沉淀的偏好、规范或经验，并通过 \`autopilot_memory_propose\` 写入候选区待用户审阅（若无值得沉淀内容请回复 \`NO_PROPOSALS\`）：`,
       '',
       blocks.join('\n\n'),
     ].join('\n');
 
     try {
-      await this.ensureSession(sessionId, this.options.masterCwd, '旁路记忆提炼 (Distill)');
+      await this.ensureSession(sessionId, this.options.masterCwd, instruction ? '长期记忆整理' : '旁路记忆提炼 (Distill)');
       if (this.options.ctx.workspaceRegistry.unpinSession) {
         try {
           await this.options.ctx.workspaceRegistry.unpinSession(sessionId);
@@ -536,10 +694,75 @@ export class SessionRouter {
       await this.sendToSession(sessionId, prompt, 'queue');
       return sessionId;
     } catch (error) {
-      this.activeDistillSessions.delete(sessionId);
+      this.finishDistill(sessionId, false);
       await this.cleanupTriageSession(sessionId);
       throw error;
     }
+  }
+
+  private finishDistill(sessionId: string, success: boolean): void {
+    this.activeDistillSessions.delete(sessionId);
+    const done = this.distillCompletions.get(sessionId);
+    this.distillCompletions.delete(sessionId);
+    done?.(success);
+  }
+
+  private journalAgent(agent: DshAgent): void {
+    const master = agent.id === this.masterSessionId;
+    const task = master ? undefined : this.options.store.getTaskBySession(agent.id);
+    if (!master && !task) return;
+    const turns = agent.session.snapshotEvents().flatMap(event => {
+      const id = event.data?.message?.id ?? event.data?.id ?? event.seq;
+      return extractTurns([event]).map(turn => ({ ...turn, ...(id === undefined ? {} : { sourceId: turn.role + ':' + id }) }));
+    });
+    const end = turns.findLastIndex(turn => turn.role === 'assistant');
+    this.options.memory.dual.appendSessionTurnsDelta({
+      sessionId: agent.id, title: task?.title ?? '总管对话', cwd: task?.cwd,
+    }, turns.slice(0, end + 1), this.options.now().toISOString());
+  }
+
+  async distillPending(modelOverride?: ModelSelectionSpec, onlySession?: string) {
+    const { memory, ctx } = this.options;
+    if (!onlySession) {
+      for (const agent of ctx.agents.list?.() ?? []) {
+        if (agent.status !== 'running') this.journalAgent(agent);
+      }
+    }
+    const dir = memory.dual.runtimeDir;
+    const sessionIds: string[] = [];
+    let candidatesAdded = 0;
+    let sessionsChecked = 0;
+    const model = this.memoryModel(modelOverride);
+    for (const source of pendingJournals(dir, onlySession)) {
+      if (this.claimedJournals.has(source.sessionId)) continue;
+      this.claimedJournals.add(source.sessionId);
+      const finish = (success: boolean) => {
+        this.claimedJournals.delete(source.sessionId);
+        if (success) commitDistillCursor(dir, source.sessionId, source.lastEventId);
+      };
+      try {
+        if (memory.hasExternalDistiller() && !source.completed.length) {
+          const result = await memory.distillTranscript(source.sessionId, source.title, source.turns,
+            { cwd: source.cwd, isMaster: source.sessionId === this.masterSessionId });
+          candidatesAdded += result.candidatesAdded;
+          finish(true);
+        } else {
+          sessionIds.push(...await this.launchJournalBatches(source, model, {
+            completed: source.completed,
+            record: (index, count) => commitDistillCursor(dir, source.sessionId, source.lastEventId, { index, count }),
+            release: () => this.claimedJournals.delete(source.sessionId),
+          }));
+        }
+        sessionsChecked++;
+      } catch (error) {
+        finish(false);
+        await this.cancelDistillSessions(sessionIds);
+        throw error;
+      }
+    }
+    if (candidatesAdded) this.notifyExternalChange('memory-candidate');
+    const mode = sessionsChecked === 0 ? 'nothing-to-distill' : sessionIds.length ? 'ephemeral-session' : 'external-distiller';
+    return { sessionsChecked, candidatesAdded, mode, sessionId: sessionIds[0], sessionIds, model };
   }
 
   /* --------------------------- Master & Models ---------------------------- */
@@ -617,16 +840,13 @@ export class SessionRouter {
       model: model.model,
       ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}),
     };
-    try {
-      if (ctx.sessionController.selectModel) {
-        await ctx.sessionController.selectModel({ sessionId, ...spec });
-        return;
-      }
-      const agent = ctx.agents.get(sessionId);
-      agent?.model?.select(spec);
-    } catch (error) {
-      ctx.logger?.warn?.(`[dsh-autopilot] failed to select model for "${sessionId}":`, error);
+    if (ctx.sessionController.selectModel) {
+      await ctx.sessionController.selectModel({ sessionId, ...spec });
+      return;
     }
+    const agent = ctx.agents.get(sessionId);
+    if (!agent?.model) throw new Error(`Model selection unavailable for session ${sessionId}`);
+    agent.model.select(spec);
   }
 
   isTriageEnabled(): boolean {
@@ -703,6 +923,10 @@ export class SessionRouter {
     }
   }
 
+  async cleanupSession(sessionId: string): Promise<void> {
+    await this.cleanupTriageSession(sessionId);
+  }
+
   private async cleanupTriageSession(sessionId: string): Promise<void> {
     this.releaseAgent(sessionId);
     const sc = this.options.ctx.sessionController;
@@ -714,8 +938,8 @@ export class SessionRouter {
       } else if (sc.dispose) {
         await sc.dispose({ sessionId });
       }
-    } catch {
-      // Optional runtime cleanup must never throw.
+    } catch (error) {
+      this.options.ctx.logger?.warn?.(`[dsh-autopilot] failed to clean up session ${sessionId}:`, error);
     }
   }
 
@@ -774,7 +998,7 @@ export class SessionRouter {
       this.erroredInCurrentRun.delete(sessionId);
       await this.sendToSession(sessionId, input.prompt, 'queue');
     } catch (error) {
-      this.options.store.deleteTask(saved.id);
+      this.deleteTask(saved.id);
       throw error;
     }
 
@@ -782,13 +1006,222 @@ export class SessionRouter {
     return this.getTaskView(saved.id)!;
   }
 
-  async sendToTask(taskId: string, text: string, mode: DshPromptMode = 'queue'): Promise<TaskView> {
+  async createScheduledTask(
+    input: CreateTaskInput & {
+      scheduleTiming?: Record<string, unknown>;
+      scheduleService?: DshScheduleService;
+    },
+  ): Promise<TaskView> {
+    const { scheduleTiming, scheduleService: svcOverride, ...taskInput } = input;
+    if (!scheduleTiming) {
+      return this.createTask(taskInput);
+    }
+
+    const scheduleService = this.getOptionalScheduleService(svcOverride);
+    if (!scheduleService) {
+      const err = new Error('schedule-service-unavailable') as Error & { status?: number };
+      err.status = 501;
+      throw err;
+    }
+
+    const originalStartMode = taskInput.startMode ?? 'later';
+    const baseBinding: TaskScheduleBinding = taskInput.schedule ?? { mode: 'recurring' };
+    let task = await this.createTask({
+      ...taskInput,
+      schedule: baseBinding,
+      startMode: originalStartMode === 'running' ? 'later' : originalStartMode,
+    });
+
+    let createdId: string | undefined;
+    let sessionEnsured = false;
+    try {
+      await this.ensureTaskSession(task.id);
+      sessionEnsured = true;
+      const entry = await scheduleService.remoteCreate({
+        title: task.title,
+        prompt: taskInput.prompt,
+        timing: scheduleTiming,
+        target: { kind: 'session', sessionId: task.sessionId },
+      });
+      createdId = entry.id;
+      const summary = baseBinding.summary || formatScheduleRule(entry);
+      const mode: 'once' | 'recurring' = isOneShotSchedule(entry) ? 'once' : baseBinding.mode;
+      task = await this.updateTaskFields(task.id, {
+        schedule: {
+          ...baseBinding,
+          mode,
+          summary,
+          scheduleId: entry.id,
+          nextRunAt: entry.status === 'active' ? entry.scheduledAt : undefined,
+          paused: Boolean(baseBinding.paused || entry.status !== 'active'),
+        },
+      });
+      if (baseBinding.paused) {
+        const res = await scheduleService.remoteEdit({ id: entry.id, action: 'update', patch: { active: false } });
+        if (res && typeof res === 'object' && 'code' in res) {
+          const err = new Error(String((res as { code: unknown }).code)) as Error & { status?: number };
+          err.status = String((res as { code: unknown }).code) === 'schedule_not_found' ? 404 : 409;
+          throw err;
+        }
+      }
+      if (originalStartMode === 'running') {
+        task = await this.sendToTask(task.id, taskInput.prompt);
+      }
+      this.notifyExternalChange('schedule-created');
+      return task;
+    } catch (error) {
+      this.deleteTask(task.id);
+      if (createdId) {
+        try {
+          await scheduleService.remoteEdit({ id: createdId, action: 'delete' });
+        } catch (cleanupError) {
+          this.options.ctx.logger?.warn?.(
+            `[dsh-autopilot] rollback failed to delete schedule "${createdId}":`,
+            cleanupError,
+          );
+        }
+      }
+      if (sessionEnsured) {
+        try {
+          await this.cleanupSession(task.sessionId);
+        } catch (cleanupError) {
+          this.options.ctx.logger?.warn?.(
+            `[dsh-autopilot] rollback failed to clean up session "${task.sessionId}":`,
+            cleanupError,
+          );
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** Adopts an unbound DSH native schedule into a tracked Kanban task without duplicating the schedule. */
+  async adoptNativeSchedule(scheduleId: string, svcOverride?: DshScheduleService): Promise<TaskView> {
+    const scheduleService = this.getOptionalScheduleService(svcOverride);
+    if (!scheduleService) {
+      const err = new Error('schedule-service-unavailable') as Error & { status?: number };
+      err.status = 501;
+      throw err;
+    }
+
+    const catalog = await scheduleService.catalog();
+    const entry = catalog.find((item) => item.id === scheduleId);
+    if (!entry) {
+      const err = new Error(`Schedule not found: ${scheduleId}`) as Error & { status?: number };
+      err.status = 404;
+      throw err;
+    }
+
+    const existingBound = this.options.store.listTasks().find((t) => t.schedule?.scheduleId === scheduleId);
+    if (existingBound) {
+      return this.getTaskView(existingBound.id)!;
+    }
+
+    const nowIso = this.options.now().toISOString();
+    const settings = this.options.store.readSettings();
+    const mode: 'once' | 'recurring' = isOneShotSchedule(entry) ? 'once' : 'recurring';
+    const summaryRule = formatScheduleRule(entry);
+    const scheduleBinding: TaskScheduleBinding = {
+      scheduleId: entry.id,
+      mode,
+      summary: summaryRule,
+      ...(entry.status === 'active' ? { nextRunAt: entry.scheduledAt } : {}),
+      paused: entry.status !== 'active',
+      executionActive: Boolean(entry.executionActive),
+    };
+
+    const canReuseSession =
+      entry.target.kind === 'session' &&
+      entry.target.sessionId !== this.masterSessionId &&
+      !this.options.store.getTaskBySession(entry.target.sessionId);
+
+    const targetCwd =
+      entry.target.kind !== 'session' && entry.target.create?.cwd
+        ? entry.target.create.cwd
+        : settings.defaultCwd || this.options.defaultCwd;
+
+    if ((canReuseSession && entry.target.kind === 'session') || entry.status === 'ended') {
+      const id = randomUUID().slice(0, 8);
+      const sessionId =
+        entry.target.kind === 'session' && entry.target.sessionId !== this.masterSessionId
+          ? entry.target.sessionId
+          : entry.lastDelivery?.targetSessionId && entry.lastDelivery.targetSessionId !== this.masterSessionId
+            ? entry.lastDelivery.targetSessionId
+            : `autopilot-task-${id}`;
+      const saved = this.options.store.saveTask({
+        id,
+        title: entry.title,
+        sessionId,
+        cwd: targetCwd,
+        status: entry.status === 'ended' ? 'done' : entry.executionActive ? 'active' : 'paused',
+        description: entry.prompt,
+        summary: entry.prompt.replace(/\s+/g, ' ').slice(0, 200) || summaryRule,
+        schedule: scheduleBinding,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      const liveAgent = this.options.ctx.agents.get(saved.sessionId);
+      if (liveAgent) this.decorate(liveAgent);
+      this.syncWorkspaceBoard(saved.cwd);
+      this.notifyExternalChange('schedule-adopted');
+      return this.getTaskView(saved.id)!;
+    }
+
+    // Target is Master or new/new_once: create a dedicated worker session and atomically rebind schedule target.
+    const task = await this.createTask({
+      title: entry.title,
+      prompt: entry.prompt,
+      description: entry.prompt,
+      cwd: targetCwd,
+      schedule: scheduleBinding,
+      startMode: 'later',
+    });
+
+    let sessionEnsured = false;
+    try {
+      await this.ensureTaskSession(task.id);
+      sessionEnsured = true;
+      const editRes = await scheduleService.remoteEdit({
+        id: entry.id,
+        action: 'update',
+        patch: { target: { kind: 'session', sessionId: task.sessionId } },
+        ...(entry.updatedAt ? { expectedUpdatedAt: entry.updatedAt } : {}),
+      });
+      if (editRes && typeof editRes === 'object' && 'code' in editRes) {
+        const code = String((editRes as { code: unknown }).code);
+        const err = new Error(code) as Error & { status?: number };
+        err.status = code === 'schedule_not_found' ? 404 : 409;
+        throw err;
+      }
+      this.notifyExternalChange('schedule-adopted');
+      return this.getTaskView(task.id)!;
+    } catch (error) {
+      this.deleteTask(task.id);
+      if (sessionEnsured) {
+        try {
+          await this.cleanupSession(task.sessionId);
+        } catch (cleanupError) {
+          this.options.ctx.logger?.warn?.(
+            `[dsh-autopilot] adopt rollback failed to clean up session "${task.sessionId}":`,
+            cleanupError,
+          );
+        }
+      }
+      throw error;
+    }
+  }
+
+  async ensureTaskSession(taskId: string): Promise<void> {
     const task = this.options.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     await this.ensureSession(task.sessionId, task.cwd, task.title);
-    if (task.model) {
-      await this.applyModelSelection(task.sessionId, task.model);
-    }
+    if (task.model) await this.applyModelSelection(task.sessionId, task.model);
+  }
+
+  async sendToTask(taskId: string, text: string, mode: DshPromptMode = 'queue'): Promise<TaskView> {
+    const task = this.options.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    await this.ensureTaskSession(taskId);
     this.structuredReportedSessions.delete(task.sessionId);
     this.erroredInCurrentRun.delete(task.sessionId);
     this.options.store.updateTask(
@@ -849,12 +1282,12 @@ export class SessionRouter {
     return this.getTaskView(updated.id)!;
   }
 
-  completeTask(taskId: string, options?: { forceArchive?: boolean }): TaskView {
+  completeTask(taskId: string, options?: { forceArchive?: boolean; recurringActive?: boolean }): TaskView {
     const existing = this.options.store.getTask(taskId);
     if (!existing) throw new Error(`Task not found: ${taskId}`);
 
     const isRecurringActive =
-      !options?.forceArchive && existing.schedule?.mode === 'recurring' && !existing.schedule.paused;
+      !options?.forceArchive && (options?.recurringActive ?? (existing.schedule?.mode === 'recurring' && !existing.schedule.paused));
 
     const updated = this.options.store.updateTask(
       taskId,
@@ -1069,9 +1502,12 @@ export class SessionRouter {
           this.compileMasterContext().dynamicDashboard,
         )
       : undefined;
-    const frozenDistillPrompt = isDistill
-      ? buildDistillPrompt(this.options.memory.buildContextMemoryBlock('master'))
-      : undefined;
+    // DSH restrictions mask global tools; the two scoped memory tools remain visible.
+    if (isDistill) disposers.push(agent.ctx.tools.restrict({ allow: [] }));
+    const memoryRole = this.activeDistillSessions.get(agent.id);
+    const frozenDistillPrompt = memoryRole === 'consolidate'
+      ? '你负责整理长期记忆。只使用 autopilot_memory_find 检索和 autopilot_memory_propose 提交 replace_section 提案，供用户审批。'
+      : isDistill ? buildDistillPrompt(this.options.memory.buildContextMemoryBlock('master')) : undefined;
 
     disposers.push(
       agent.ctx.systemPrompt.section({
@@ -1097,14 +1533,12 @@ export class SessionRouter {
             return frozenDistillPrompt!;
           }
           const latestTask = this.options.store.getTask(task!.id) ?? task!;
-          const liveMemory = this.options.memory.buildContextMemoryBlock('worker', latestTask.cwd);
-          const bundledSkills = renderBundledSkillsBlock(latestTask.skills);
-          return buildWorkerPrompt(latestTask, liveMemory, bundledSkills);
+          return this.workerPrompt(latestTask);
         },
       }),
     );
 
-    const role = isMaster ? 'master' : isTriage ? 'triage' : isDistill ? 'distill' : 'worker';
+    const role = isMaster ? 'master' : isTriage ? 'triage' : isDistill ? this.activeDistillSessions.get(agent.id)! : 'worker';
     for (const tool of this.options.toolsFor(role, task, agent.id)) {
       disposers.push(agent.ctx.tools.register(tool));
     }
@@ -1126,7 +1560,7 @@ export class SessionRouter {
 
   private onAgentError(agent: DshAgent, error: unknown): void {
     if (isDistillSessionId(agent.id)) {
-      this.activeDistillSessions.delete(agent.id);
+      this.finishDistill(agent.id, false);
       void this.cleanupTriageSession(agent.id);
       return;
     }
@@ -1159,7 +1593,7 @@ export class SessionRouter {
 
   private async onAgentIdle(agent: DshAgent): Promise<void> {
     if (isDistillSessionId(agent.id)) {
-      this.activeDistillSessions.delete(agent.id);
+      this.finishDistill(agent.id, true);
       this.notifyExternalChange('memory-distill-finished');
       await this.cleanupTriageSession(agent.id);
       return;
@@ -1174,13 +1608,12 @@ export class SessionRouter {
       return;
     }
 
+    this.journalAgent(agent);
     if (agent.id === this.masterSessionId) {
       const events = agent.session.snapshotEvents();
-      const turns = extractTurns(events);
       this.telemetry.ingestSessionEvents(events);
       this.telemetry.persist();
-      const distilled = await this.options.memory.distillTranscript(agent.id, '总管对话', turns, { isMaster: true });
-      if (distilled.candidatesAdded > 0) this.notifyExternalChange('memory-candidate');
+      if (this.options.memory.hasExternalDistiller()) await this.distillPending(undefined, agent.id);
       return;
     }
 
@@ -1242,9 +1675,6 @@ export class SessionRouter {
       await this.drainInbox();
     }
 
-    const distilled = await this.options.memory.distillTranscript(agent.id, task.title, turns, { cwd: task.cwd });
-    if (distilled.candidatesAdded > 0) {
-      this.notifyExternalChange('memory-candidate');
-    }
+    if (this.options.memory.hasExternalDistiller()) await this.distillPending(undefined, agent.id);
   }
 }
