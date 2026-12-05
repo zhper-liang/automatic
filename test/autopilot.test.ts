@@ -2299,6 +2299,10 @@ test('Phase 4 converged 4-tool surface & autopilot-memory skill: memory_find ind
     const workerPromptWithSkill = workerA.sections.get('dsh-autopilot')!();
     assert.match(workerPromptWithSkill, /内置技能：autopilot-memory/);
     assert.match(workerPromptWithSkill, /2-Action 落盘规则/);
+    assert.match(workerPromptWithSkill, new RegExp(`plans/${taskA.id}\\.md`));
+    assert.match(workerPromptWithSkill, /计划重读软要求/);
+    assert.match(workerPromptWithSkill, /核实后再打 `\[x\]`/);
+    assert.match(workerPromptWithSkill, /交付前阶段全完成自检/);
 
     // Older empty skill lists remain enabled until the dedicated switch is explicitly disabled.
     app.store.updateSettings({ enabledSkills: [] });
@@ -3343,6 +3347,298 @@ test('0-token workspace scaffold, RRULE parsing, automation adopt/history/clear,
     assert.ok(sseChunks.length > beforeCount, 'managed worker session agent/status must broadcast SSE');
     sseController.abort();
     await ssePromise;
+  } finally {
+    disposeFiber();
+    server.closeAllConnections();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workspace profile hints, multi-schedule workspace isolation, proposal cooldown/dedup, and unmanaged session direct messaging', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-autopilot-v061-'));
+  let nowMs = Date.parse('2026-12-05T10:00:00.000Z');
+  const { ctx, agents, disposeFiber } = createFakeDshContext();
+
+  // Register multiple distinct workspaces (code repo + life/personal workspace)
+  ctx.workspaceRegistry.list = () => [
+    { id: 'ws:code', path: '/tmp/repo-code', title: 'RepoCode' },
+    { id: 'ws:life', path: '/tmp/life-admin', title: 'LifeAdmin' },
+  ];
+
+  // Create a native unmanaged DSH session (NOT in tasks.json, NOT decorated by autopilot)
+  await ctx.sessionController.create({ sessionId: 'native-chat-42', workspaceId: 'ws:code' });
+  const nativeAgent = agents.get('native-chat-42')!;
+  nativeAgent.title = '排查支付回调';
+  (nativeAgent as { cwd?: string }).cwd = '/tmp/repo-code';
+  nativeAgent.events.push(
+    { type: 'user/message', seq: 0, text: '先看一下 webhook 签名校验' },
+    { type: 'assistant/message', seq: 1, text: '已定位到 timestamp 偏差超过 5 分钟。' },
+  );
+
+  // Also simulate a persisted-but-unloaded unmanaged session returned by sessionController.list
+  const persistedUnmanaged = {
+    id: 'native-persisted-77',
+    title: '周末旅行规划',
+    cwd: '/tmp/life-admin',
+    status: 'idle',
+  };
+  (ctx.sessionController as { list?: () => unknown[] }).list = () => [persistedUnmanaged];
+
+  const app = createAutopilot(ctx, {
+    stateDir: dir,
+    defaultCwd: '/tmp/repo-code',
+    heartbeatMinutes: 60,
+    now: () => new Date(nowMs),
+  });
+
+  const server = createServer((req, res) => {
+    void app.bridge.handleHttp(req, res);
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}/api/autopilot`;
+
+    // 1) Workspace profile hints & prompt discipline for independent per-item workspace matching
+    const wsCodeKey = projectKeyForCwd('/tmp/repo-code');
+    const wsLifeKey = projectKeyForCwd('/tmp/life-admin');
+    app.memory.writeMarkdownFile(
+      `long_term/workspaces/${wsCodeKey}/profile.md`,
+      '# RepoCode\n\n## 项目定位\n后端支付网关与订单结算微服务。\n',
+    );
+    app.memory.writeMarkdownFile(
+      `long_term/workspaces/${wsLifeKey}/profile.md`,
+      '# LifeAdmin\n\n## 项目定位\n个人日程、差旅安排与生活提醒。\n',
+    );
+
+    const master = (await app.router.ensureMaster()) as FakeAgent;
+    const compiled = app.router.compileMasterContext();
+    assert.match(compiled.staticPrefix, /多任务\/多日程隔离铁律/);
+    assert.match(compiled.staticPrefix, /严禁惯性沿用上一条任务的 `cwd`/);
+    assert.match(compiled.staticPrefix, /autopilot_task_send\(\{ sessionId, text \}\)/);
+
+    assert.match(compiled.dynamicDashboard, /定位：后端支付网关与订单结算微服务/);
+    assert.match(compiled.dynamicDashboard, /定位：个人日程、差旅安排与生活提醒/);
+    assert.match(compiled.dynamicDashboard, /未接管的现有会话/);
+    assert.match(compiled.dynamicDashboard, /native-chat-42/);
+    assert.match(compiled.dynamicDashboard, /排查支付回调/);
+
+    // Fuzzy workspace title resolution in autopilot_task_create routes cleanly to the right workspace
+    const createTool = master.tools.get('autopilot_task_create')!;
+    const lifeTask = (await createTool.execute(
+      { title: '订机票提醒', prompt: '提醒用户明天订去上海的机票', cwd: 'LifeAdmin', startMode: 'later' },
+      {},
+    )) as { task: { id: string; cwd: string } };
+    assert.equal(lifeTask.task.cwd, '/tmp/life-admin');
+
+    // Focus Slot workspace list includes profileHint + unmanagedSessions
+    const wsTool = master.tools.get('autopilot_workspace_list')!;
+    const wsOut = (await wsTool.execute({}, {})) as {
+      workspaces: Array<{ path: string; profileHint?: string; unmanagedSessions?: Array<{ sessionId: string }> }>;
+    };
+    const codeWs = wsOut.workspaces.find((w) => w.path === '/tmp/repo-code')!;
+    const lifeWs = wsOut.workspaces.find((w) => w.path === '/tmp/life-admin')!;
+    assert.match(codeWs.profileHint ?? '', /支付网关/);
+    assert.ok(codeWs.unmanagedSessions?.some((s) => s.sessionId === 'native-chat-42'));
+    assert.ok(lifeWs.unmanagedSessions?.some((s) => s.sessionId === 'native-persisted-77'));
+
+    // 2) Direct messaging & reading of unmanaged sessions WITHOUT taking them over
+    const listTool = master.tools.get('autopilot_task_list')!;
+    const listOut = (await listTool.execute({}, {})) as {
+      tasks: unknown[];
+      unmanagedSessions: Array<{ sessionId: string; managed: false }>;
+    };
+    assert.ok(listOut.unmanagedSessions.some((s) => s.sessionId === 'native-chat-42'));
+    assert.ok(listOut.unmanagedSessions.some((s) => s.sessionId === 'native-persisted-77'));
+
+    const readTool = master.tools.get('autopilot_task_read')!;
+    const unmanagedTail = (await readTool.execute({ sessionId: 'native-chat-42', limit: 4 }, {})) as {
+      managed: boolean;
+      sessionId: string;
+      turns: Array<{ role: string; text: string }>;
+    };
+    assert.equal(unmanagedTail.managed, false);
+    assert.equal(unmanagedTail.sessionId, 'native-chat-42');
+    assert.equal(unmanagedTail.turns.length, 2);
+
+    const sendTool = master.tools.get('autopilot_task_send')!;
+    const sentDirect = (await sendTool.execute(
+      { sessionId: 'native-chat-42', text: '顺便把签名容差改成 3 分钟' },
+      {},
+    )) as { sent: boolean; managed: boolean; sessionId: string; title?: string; cwd?: string };
+    assert.equal(sentDirect.sent, true);
+    assert.equal(sentDirect.managed, false);
+    assert.equal(sentDirect.sessionId, 'native-chat-42');
+    assert.equal(sentDirect.title, '排查支付回调');
+    assert.equal(sentDirect.cwd, '/tmp/repo-code');
+    assert.equal(nativeAgent.prompts.length, 1);
+    assert.match(nativeAgent.prompts[0]!.text, /签名容差改成 3 分钟/);
+
+    // Also works when LLM passes unmanaged sessionId in taskId field by mistake
+    const sentFallback = (await sendTool.execute(
+      { taskId: 'native-chat-42', text: '再补跑一遍单测' },
+      {},
+    )) as { sent: boolean; managed: boolean; sessionId: string };
+    assert.equal(sentFallback.sent, true);
+    assert.equal(sentFallback.managed, false);
+    assert.equal(nativeAgent.prompts.length, 2);
+
+    // Unmanaged session MUST remain undecorated and absent from tasks.json
+    assert.equal(app.store.getTaskBySession('native-chat-42'), undefined);
+    assert.equal(nativeAgent.sections.size, 0);
+    assert.equal(nativeAgent.tools.size, 0);
+
+    // Refuses sending into internal master/triage sessions and non-existent sessions
+    await assert.rejects(() => sendTool.execute({ sessionId: 'autopilot-master', text: 'loop' }, {}), /internal/i);
+    await assert.rejects(() => sendTool.execute({ sessionId: 'missing-session-999', text: 'hi' }, {}), /not found/i);
+
+    // HTTP /sessions routes for unmanaged sessions
+    const sessionsRes = await fetch(`${base}/sessions`);
+    assert.equal(sessionsRes.status, 200);
+    const sessionsJson = (await sessionsRes.json()) as { unmanaged: Array<{ sessionId: string }> };
+    assert.ok(sessionsJson.unmanaged.some((s) => s.sessionId === 'native-chat-42'));
+
+    const httpReplyRes = await fetch(`${base}/sessions/native-chat-42/reply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'HTTP 直发未接管会话测试' }),
+    });
+    assert.equal(httpReplyRes.status, 200);
+    assert.equal(nativeAgent.prompts.length, 3);
+
+    const httpTailRes = await fetch(`${base}/sessions/native-chat-42/tail?limit=5`);
+    assert.equal(httpTailRes.status, 200);
+    const httpTailJson = (await httpTailRes.json()) as { managed: boolean; turns: unknown[] };
+    assert.equal(httpTailJson.managed, false);
+    assert.ok(httpTailJson.turns.length >= 4);
+
+    // 3) Memory proposal anti-spam: cooldown, near-duplicate collapsing, already-in-long-term, previously-rejected, and exemptions
+    const proposeTool = master.tools.get('autopilot_memory_propose')!;
+
+    // First proposal succeeds
+    const p1 = (await proposeTool.execute(
+      {
+        content: '周报统一使用紧凑的 Markdown 三列表格输出。',
+        suggestedTarget: 'long_term/global/user_profile.md',
+        evidence: '用户明确要求以后周报统一用三列表格。',
+      },
+      {},
+    )) as { queuedInCandidates: boolean; deduplicated?: boolean; card?: { candidateId: string } };
+    assert.equal(p1.queuedInCandidates, true);
+    assert.equal(p1.deduplicated, false);
+
+    // Immediate near-duplicate is collapsed instead of creating a second card
+    const pDup = (await proposeTool.execute(
+      {
+        content: '周报统一使用紧凑的 Markdown 三列表格输出！',
+        suggestedTarget: 'long_term/global/user_profile.md',
+      },
+      {},
+    )) as { queuedInCandidates: boolean; deduplicated?: boolean };
+    assert.equal(pDup.queuedInCandidates, true);
+    assert.equal(pDup.deduplicated, true);
+    assert.equal(app.memory.listProposals('pending').length, 1);
+
+    // Immediate second distinct proposal from same session is throttled by default 10-hour cooldown
+    nowMs += 9 * 60 * 60_000; // +9h (still within 10h cooldown)
+    const pThrottled = (await proposeTool.execute(
+      {
+        content: '代码审查优先关注并发锁与边界回滚逻辑。',
+        suggestedTarget: 'long_term/global/user_profile.md',
+      },
+      {},
+    )) as { queuedInCandidates: boolean; throttled?: boolean; retryAfterSeconds?: number };
+    assert.equal(pThrottled.queuedInCandidates, false);
+    assert.equal(pThrottled.throttled, true);
+    assert.ok((pThrottled.retryAfterSeconds ?? 0) >= 3500);
+    assert.equal(app.memory.listProposals('pending').length, 1);
+
+    // After 10h cooldown expires (+1h more), distinct proposal succeeds
+    nowMs += 60 * 60_000;
+    const p2 = (await proposeTool.execute(
+      {
+        content: '代码审查优先关注并发锁与边界回滚逻辑。',
+        suggestedTarget: 'long_term/global/user_profile.md',
+      },
+      {},
+    )) as { queuedInCandidates: boolean; card?: { candidateId: string } };
+    assert.equal(p2.queuedInCandidates, true);
+    assert.equal(app.memory.listProposals('pending').length, 2);
+
+    // Reject p2, advance past 10h cooldown, and verify re-proposing the rejected rule is skipped
+    app.memory.rejectProposal(p2.card!.candidateId);
+    nowMs += 11 * 60 * 60_000;
+    const pRejectedAgain = (await proposeTool.execute(
+      {
+        content: '代码审查优先关注并发锁与边界回滚逻辑。',
+        suggestedTarget: 'long_term/global/user_profile.md',
+      },
+      {},
+    )) as { queuedInCandidates: boolean; skipped?: string };
+    assert.equal(pRejectedAgain.queuedInCandidates, false);
+    assert.equal(pRejectedAgain.skipped, 'previously_rejected');
+
+    // Already present in target long_term file is skipped
+    const pAlready = (await proposeTool.execute(
+      {
+        content: '后端支付网关与订单结算微服务。',
+        suggestedTarget: `long_term/workspaces/${wsCodeKey}/profile.md`,
+      },
+      {},
+    )) as { queuedInCandidates: boolean; skipped?: string };
+    assert.equal(pAlready.queuedInCandidates, false);
+    assert.equal(pAlready.skipped, 'already_in_long_term');
+
+    // Explicit workspace profile.md new_file proposal is exempt from cooldown
+    const pProfile = (await proposeTool.execute(
+      {
+        content: '# RepoCode\n\n## 项目定位\n更新版画像内容。',
+        suggestedTarget: `long_term/workspaces/${wsCodeKey}/profile.md`,
+        action: 'new_file',
+      },
+      {},
+    )) as { queuedInCandidates: boolean };
+    assert.equal(pProfile.queuedInCandidates, true);
+
+    // Setting memoryProposalCooldownMinutes to 0 disables throttling
+    app.store.updateSettings({ memoryProposalCooldownMinutes: 0 });
+    const pNoCooldown1 = (await proposeTool.execute(
+      { content: '独立测试规则甲：关闭冷却后立即允许提交。', suggestedTarget: 'long_term/global/user_profile.md' },
+      {},
+    )) as { queuedInCandidates: boolean };
+    const pNoCooldown2 = (await proposeTool.execute(
+      { content: '独立测试规则乙：关闭冷却后连续提交也放行。', suggestedTarget: 'long_term/global/user_profile.md' },
+      {},
+    )) as { queuedInCandidates: boolean };
+    assert.equal(pNoCooldown1.queuedInCandidates, true);
+    assert.equal(pNoCooldown2.queuedInCandidates, true);
+
+    // 4) adoptNativeSchedule inherits target session's real cwd instead of blindly using defaultCwd
+    const nativeLifeAgent = await ctx.sessionController.create({ sessionId: 'native-life-9', workspaceId: 'ws:life' });
+    void nativeLifeAgent;
+    const lifeSessionAgent = agents.get('native-life-9')!;
+    (lifeSessionAgent as { cwd?: string }).cwd = '/tmp/life-admin';
+    const fakeScheduleSvc: DshScheduleService = {
+      catalog: async () => [
+        {
+          id: 'sched-life-session',
+          title: '每月水电费提醒',
+          prompt: '提醒缴纳水电费',
+          kind: 'daily',
+          time: '09:00:00',
+          timeZone: 'Asia/Shanghai',
+          scheduledAt: '2026-12-06T01:00:00.000Z',
+          status: 'active',
+          target: { kind: 'session', sessionId: 'native-life-9' },
+        },
+      ],
+      remoteCreate: async () => { throw new Error('unused'); },
+      remoteEdit: async () => ({}),
+    };
+    const adoptedLife = await app.router.adoptNativeSchedule('sched-life-session', fakeScheduleSvc);
+    assert.equal(adoptedLife.cwd, '/tmp/life-admin');
   } finally {
     disposeFiber();
     server.closeAllConnections();

@@ -5,6 +5,7 @@ import type {
   InboxEvent,
   Task,
   TaskView,
+  UnmanagedSessionSummary,
   WorkspaceSummary,
 } from './types.ts';
 
@@ -22,6 +23,7 @@ export interface MasterContextInput {
   bundledSkillsBlock?: string;
   openTasks: Array<TaskView | Task>;
   foldedLaterCount?: number;
+  unmanagedSessions?: UnmanagedSessionSummary[];
   settings?: AutopilotSettings;
   workspaces?: WorkspaceSummary[];
   dispatchState?: string;
@@ -84,9 +86,18 @@ export function formatWorkspaceLines(workspaces?: WorkspaceSummary[]): string {
   return workspaces
     .map((ws) => {
       const label = ws.title && ws.title !== ws.path ? `${ws.title} (${ws.path})` : ws.path;
-      return ws.boardSummary ? `- ${label} — ${ws.boardSummary}` : `- ${label}`;
+      const meta: string[] = [];
+      if (ws.profileHint) meta.push(`定位：${ws.profileHint}`);
+      if (ws.boardSummary) meta.push(`状态：${ws.boardSummary}`);
+      return meta.length ? `- ${label} — ${meta.join(' | ')}` : `- ${label}`;
     })
     .join('\n');
+}
+
+export function formatUnmanagedSessionLine(session: UnmanagedSessionSummary): string {
+  const name = session.title?.trim() || session.sessionId;
+  const parts = [`- [${session.status || 'idle'}] ${name} (session=${session.sessionId}${session.cwd ? `, cwd=${session.cwd}` : ''})`];
+  return parts.join(' | ');
 }
 
 /**
@@ -100,10 +111,10 @@ export function compileMasterContext(input: MasterContextInput): CompiledMasterC
     '',
     '## 工作原则',
     input.bundledSkillsBlock?.includes('### 内置技能：autopilot-memory') ? MEMORY_SKILL_GUIDANCE : '',
-    '1. 简单问题直接回答；需要持续跟进、查资料、写代码或独立上下文的事务，用 `autopilot_task_create` 拆成独立子会话执行。若用户只是随口提出粗略想法且尚缺关键要求，可先用 `startMode: "triage"` 放入「分诊 / 待完善」列，待补充明确后再启动。凡用户要求设置定时提醒、预约执行或周期自动化任务，**优先调用 `autopilot_task_create` 并传入 `schedule` 参数**直接创建绑定原生调度的看板任务，不要单独调用零散的 `schedule_create`（以便在看板中统一跟踪、编辑与验收）。',
-    '2. 【默认工作区由你自动选择】当用户未显式指定目录时，请根据运行态面板中的「可用工作区清单」与任务语义自动选择最匹配的 `cwd` 传入 `autopilot_task_create`；若用户口头指定了模型（如 "deepseek-reasoner"）、目录、技能或优先级，则优先按用户要求覆盖。',
-    '3. 用户随口补充既有事务时，对照最新任务列表，用 `autopilot_task_send` 路由到原任务子会话，不要重复新建任务。',
-    '4. 保持总管上下文轻量：需要深挖某个任务或工作区细节时，按需调用 `autopilot_task_read` 或 `autopilot_workspace_list` 临时挂载（Focus Slot），处理完不必重复携带冗长日志。',
+    '1. 【先判路由，再决定是否建任务】简单问答、概念解释或一次性简短润色**直接回复**，不要拆任务。补充既有看板任务时，对照任务列表调 `autopilot_task_send({ taskId, text })`，严禁重复新建。若用户要把消息/指令发往**未接管的现有会话**，先查看「未接管的现有会话」或调 `autopilot_task_list` 确认 `sessionId`，直接调用 `autopilot_task_send({ sessionId, text })` 投递（无需强行接管，也不要另起重复任务；需查看其上下文时调用 `autopilot_task_read({ sessionId })`）。需要持续跟进、查资料、写代码或独立上下文的新事务，调用 `autopilot_task_create` 拆成独立子会话；若只是粗略想法且尚缺关键要求，先用 `startMode: "triage"` 放入「分诊 / 待完善」。凡定时提醒、预约执行或周期自动化，**优先调用 `autopilot_task_create` 并传入 `schedule`（含 `timing`）**直接绑定原生调度，不要单独调用零散的 `schedule_create`（除非用户明确要求立即先跑一次，否则保持默认 `startMode: "later"`）。',
+    '2. 【逐项独立匹配工作区 —— 严禁打包塞进同一工作区】用户未显式指定目录时，必须对照最新「可用工作区清单」（含各区路径与项目定位）及 `board.md`，按**该条任务或日程本身的领域语义**精准传入 `cwd`。**多任务/多日程隔离铁律**：当用户在一次对话或同一条消息中提出多个任务、提醒或日程时，**每一条都必须逐一独立判定归属工作区并分别传入各自匹配的 `cwd`**；**严禁惯性沿用上一条任务的 `cwd`**，严禁把不相关的多个日程打包塞进同一个工作区！若某项个人提醒/通用日程明显不属于特定代码仓库，优先选通用/生活类工作区（若已注册）；若在多个工作区间归属不清，先放 `triage` 或简短确认归属，不要盲目丢进无关代码仓库。用户口头指定的目录、模型（如 "deepseek-reasoner"）、技能或优先级始终优先覆盖默认设置。',
+    '3. 【派单自包含与粒度准确】子会话与总管完全隔离、看不到总管历史对话。调用 `autopilot_task_create` 时，`prompt` 必须自包含：写清目标、已知背景/文件路径、硬约束与预期交付物，严禁出现“处理刚才说的事”等含糊指代。强耦合的同一目标合并为一个任务；互不依赖的多项事务或不同触发时间的多个日程必须拆开建单。',
+    '4. 保持总管上下文轻量：需要深挖某个任务、未接管会话或工作区细节时，按需调用 `autopilot_task_read` 或 `autopilot_workspace_list` 临时挂载（Focus Slot），处理完不必重复携带冗长日志。',
     '5. 子会话的结果与决策选项会直接上浮到看板卡片；收到 `[Autopilot Inbox]` 后台批次或巡检唤醒时，遵循 **Start Quiet** 原则——若当前无需打扰用户，直接输出 `NO_ACTION` 或仅静默更新状态，不重复催促无新进展的事。',
     '6. 【双轨记忆工具】查目录或历史背景调用 `autopilot_memory_find`（不传 query 看目录与章节，传 query 检索；需读全文直接用原生读文件工具读返回的 `absPath`）；跨区实时态势用 `autopilot_runtime_write` 覆写 `dispatch_state.md`；值得长期沉淀的偏好/规范调用 `autopilot_memory_propose`（附 `suggestedTarget` 与 `evidence`）放入候选区待用户审批（严禁直接写 `long_term/` 或假定已生效）。',
     '7. 【KV 静态前缀约定】本系统提示词在两次上下文压缩之间保持静态冻结以最大化 KV 缓存命中；实时面板、工作区动态与长期记忆更新会随消息尾部的 `[Autopilot Context]` 快照或增量送达。若本轮用户消息未附带 `[Autopilot Context]` 且你要查进度、派发/路由任务、选工作区或跨区协调，先调用 `autopilot_context_sync` 获取最新运行态面板；若感知刚经历上下文压缩，调用 `autopilot_context_sync(forceFull: true)` 恢复全量面板；简单通用问答直接回复即可。',
@@ -141,7 +152,7 @@ export function compileMasterContext(input: MasterContextInput): CompiledMasterC
   if (input.dispatchState?.trim()) {
     sections.push('', '### 总管调度态 (runtime/orchestrator/dispatch_state.md)', input.dispatchState.trim());
   }
-  sections.push('', '### 可用工作区清单（供自动选择 cwd）', formatWorkspaceLines(input.workspaces));
+  sections.push('', '### 可用工作区清单（供逐项独立选择 cwd）', formatWorkspaceLines(input.workspaces));
   if (input.workspaceBoards?.length) {
     sections.push('', '### 活跃工作区面板 (board.md)');
     for (const board of input.workspaceBoards) {
@@ -150,6 +161,13 @@ export function compileMasterContext(input: MasterContextInput): CompiledMasterC
     }
   }
   sections.push('', '### 当前任务（与看板同步）', taskBlock);
+  if (input.unmanagedSessions?.length) {
+    sections.push(
+      '',
+      '### 未接管的现有会话（可直接用 autopilot_task_send 传 sessionId 发送，无需接管）',
+      ...input.unmanagedSessions.map(formatUnmanagedSessionLine),
+    );
+  }
 
   const dynamicDashboard = sections.join('\n').trim();
 
@@ -186,8 +204,9 @@ export function buildWorkerPrompt(task: Task, memoryBlock: string, bundledSkills
     task.schedule?.summary ? `关联调度：${task.schedule.mode === 'recurring' ? '重复' : '定时'} (${task.schedule.summary})` : '',
     task.skills?.length ? `优先参考技能：${task.skills.join(', ')}` : '',
     '请专注推进本任务，充分利用当前环境已安装的通用工具与 MCP。查记忆目录/历史事实调用 `autopilot_memory_find`（配合原生读文件工具按需读 `absPath`）；更新本区运行态面板或调研笔记调用 `autopilot_runtime_write`（如 `board.md` / `scratchpad.md` / `plans/<name>.md`，`board.md` 只写叙述节）；值得跨任务留存的经验调用 `autopilot_memory_propose`（带 `suggestedTarget` 与 `evidence`）提议进入候选区。',
+    `【计划重读软要求】多步骤或长上下文任务建议用 \`autopilot_runtime_write\` 在 \`plans/${task.id}.md\` 维护分阶段清单；开始新阶段、做关键决策、报错重试或上下文变长前，先通过 \`autopilot_memory_find\` + 原生读文件主动重读 \`plans/${task.id}.md\` 与 \`board.md\`，把目标与剩余步骤拉回当前注意力窗口，避免跑偏。`,
     bundledSkillsBlock?.includes('### 内置技能：autopilot-memory') ? MEMORY_SKILL_GUIDANCE : '',
-    '【重要】当你完成交付、遇到阻塞、或有 2～4 个明确方案需要用户拍板时，请调用 `autopilot_report`（填写 status、summary，必要时附带 ask、options 和 deliverables），系统会在看板卡片上自动渲染可点击按钮给用户。',
+    `【重要】当你完成交付、遇到阻塞、或有 2～4 个明确方案需要用户拍板时，请调用 \`autopilot_report\`（填写 status、summary，必要时附带 ask、options 和 deliverables），系统会在看板卡片上自动渲染可点击按钮给用户。汇报 \`status: "done"\` 前，若维护了 \`plans/${task.id}.md\`，先重读确认所有阶段均已完成、各项已核实并勾选 \`[x]\`。`,
     '',
     '## 记忆上下文（软先验参考）',
     memoryBlock,

@@ -394,6 +394,11 @@ export class AutopilotBridge {
       return;
     }
 
+    if (subPath === '/sessions' || subPath.startsWith('/sessions/')) {
+      await this.handleSessionRoute(method, subPath, url, req, res);
+      return;
+    }
+
     if (subPath === '/memory' || subPath.startsWith('/memory/')) {
       await this.handleMemoryRoute(method, subPath, url, req, res);
       return;
@@ -681,6 +686,52 @@ export class AutopilotBridge {
     }
 
     sendJson(res, 404, { error: 'task-route-not-found' });
+  }
+
+  private async handleSessionRoute(
+    method: string,
+    subPath: string,
+    url: URL,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const { router } = this.options;
+    if (method === 'GET' && subPath === '/sessions') {
+      sendJson(res, 200, {
+        unmanaged: await router.listAllUnmanagedSessions(),
+        tasks: router.listTaskViews(),
+      });
+      return;
+    }
+
+    const parts = subPath.split('/').filter(Boolean); // ['sessions', sessionId, action?]
+    const rawId = parts[1];
+    const action = parts[2];
+    if (!rawId) {
+      sendJson(res, 404, { error: 'session-id-missing' });
+      return;
+    }
+    const sessionId = decodeURIComponent(rawId);
+
+    if (method === 'POST' && action === 'reply') {
+      const body = await readJsonBody(req);
+      const mode: DshPromptMode = body.mode === 'steer' ? 'steer' : 'queue';
+      const result = await router.sendToExistingSession(sessionId, asNonEmpty(body.text, 'text'), mode);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (method === 'GET' && action === 'tail') {
+      const limit = Number(url.searchParams.get('limit') || '6');
+      const data = await router.readSessionTail(
+        sessionId,
+        Number.isFinite(limit) && limit > 0 ? Math.min(20, limit) : 6,
+      );
+      sendJson(res, 200, data);
+      return;
+    }
+
+    sendJson(res, 404, { error: 'session-route-not-found' });
   }
 
   private async handleMemoryRoute(

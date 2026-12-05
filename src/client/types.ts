@@ -68,6 +68,7 @@ export interface WorkspaceSummary {
   id: string;
   path: string;
   title?: string;
+  profileHint?: string;
   boardSummary?: string;
 }
 

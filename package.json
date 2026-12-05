@@ -8,6 +8,7 @@
     "url": "git+https://github.com/zhper-liang/automatic.git"
   },
   "main": "./lib/index.js",
+  "icon": "./docs/assets/automatic-icon.png",
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
@@ -23,6 +24,7 @@
     "cordis.bundle.yml",
     "cordis.patch.example.yml",
     "docs/assets/banner.svg",
+    "docs/assets/automatic-icon.png",
     "README.en.md",
     "CHANGELOG.md"
   ],

@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { withFileLock } from './filememo.ts';
 import { appendItem, itemBlocks, makeItem, renderItem } from './memory-items.ts';
 import { DualMemoryStore, projectBoardMetadata } from './dual-memory.ts';
-import { normalizeProjectCwd, projectKeyForCwd, type AutopilotStore } from './store.ts';
+import { DEFAULT_MEMORY_PROPOSAL_COOLDOWN_MINUTES, normalizeProjectCwd, projectKeyForCwd, type AutopilotStore } from './store.ts';
 import type {
   DistilledMemory,
   FormalMemorySnapshot,
@@ -110,6 +110,8 @@ export class MemoryManager {
   private readonly now: () => Date;
   private formalCache?: { value: FormalMemorySnapshot; expiresAt: number };
   private candidatesCache?: { value: MemoryCandidate[]; expiresAt: number };
+  private readonly lastProposalAtBySession = new Map<string, number>();
+  private readonly lastAutoDistillAtBySession = new Map<string, number>();
 
   constructor(
     store: AutopilotStore,
@@ -378,9 +380,15 @@ export class MemoryManager {
     const target = this.dual.resolveAllowedMarkdownPath(input.suggestedTarget || this.defaultTargetForLayer(layer, input.suggestedProject), ['long_term']).relPath;
     const action = input.action ?? 'append';
     const section = input.suggestedSection?.trim() || undefined;
+    const normalized = normalizeMemoryText(content);
+    const grams = bigrams(normalized);
     return withFileLock(join(this.dual.inboxDir, '.propose.lock'), () => {
-      const matching = this.listProposals('pending').find(card => card.suggestedTarget === target &&
-        card.action === action && card.suggestedSection === section && normalizeMemoryText(card.content) === normalizeMemoryText(content));
+      const matching = this.listProposals('pending').find((card) => {
+        if (card.suggestedTarget !== target || card.action !== action || card.suggestedSection !== section) return false;
+        const cardNorm = normalizeMemoryText(card.content);
+        if (cardNorm === normalized) return true;
+        return normalized.length >= 12 && jaccard(bigrams(cardNorm), grams) >= 0.82;
+      });
       const card = matching ?? this.dual.createProposal({
         sourceSession: input.source, suggestedTarget: target, suggestedProject: input.suggestedProject,
         suggestedSection: section, action, content, evidence: input.evidence, createdAt: this.now().toISOString(),
@@ -388,6 +396,141 @@ export class MemoryManager {
       if (!matching) this.candidatesCache = undefined;
       return { candidate: this.toCandidate(card), card, deduplicated: Boolean(matching) };
     });
+  }
+
+  /**
+   * Guarded proposal entry point for Agent tool calls (`autopilot_memory_propose`):
+   * prevents instant/frequent proposal spam via target-already-present checks, rejected-history
+   * checks, near-duplicate collapsing, and per-session cooldown throttling.
+   */
+  proposeFromAgent(input: {
+    sessionId?: string;
+    role: 'master' | 'worker' | 'distill' | 'consolidate';
+    content: string;
+    source: string;
+    suggestedLayer?: MemoryLayer;
+    suggestedProject?: string;
+    suggestedTarget?: string;
+    suggestedSection?: string;
+    action?: MemoryProposalAction;
+    evidence?: string;
+  }): {
+    queuedInCandidates: boolean;
+    deduplicated?: boolean;
+    throttled?: boolean;
+    retryAfterSeconds?: number;
+    skipped?: 'already_in_long_term' | 'previously_rejected';
+    note?: string;
+    candidate?: MemoryCandidate;
+    card?: MemoryProposalCard;
+  } {
+    const content = input.content.trim();
+    if (!content) throw new Error('Memory candidate content must be non-empty');
+    const layer = input.suggestedLayer ?? (input.suggestedProject ? 'project' : 'all-projects');
+    const target = this.dual.resolveAllowedMarkdownPath(
+      input.suggestedTarget || this.defaultTargetForLayer(layer, input.suggestedProject),
+      ['long_term'],
+    ).relPath;
+    const action = input.action ?? 'append';
+    const section = input.suggestedSection?.trim() || undefined;
+    const normalized = normalizeMemoryText(content);
+    const grams = bigrams(normalized);
+    const isProfileGeneration = action === 'new_file' && target.endsWith('/profile.md');
+    const isInteractive = input.role === 'master' || input.role === 'worker';
+
+    if (action === 'append' && normalized.length >= 8) {
+      const existingDoc = normalizeMemoryText(this.readMarkdownFile(target)?.content ?? '');
+      if (existingDoc.includes(normalized)) {
+        return {
+          queuedInCandidates: false,
+          skipped: 'already_in_long_term',
+          note: '目标长期记忆文件已包含相同内容，无需重复提案。',
+        };
+      }
+    }
+
+    const pendingMatch = this.listProposals('pending').find((card) => {
+      if (card.suggestedTarget !== target) return false;
+      const cardNorm = normalizeMemoryText(card.content);
+      if (cardNorm === normalized) return true;
+      return normalized.length >= 12 && jaccard(bigrams(cardNorm), grams) >= 0.8;
+    });
+    if (pendingMatch) {
+      return {
+        queuedInCandidates: true,
+        deduplicated: true,
+        candidate: this.toCandidate(pendingMatch),
+        card: pendingMatch,
+        note: '待审区已有相同或高度相似的提案，已自动去重。',
+      };
+    }
+
+    if (input.role !== 'consolidate' && !isProfileGeneration) {
+      const rejectedMatch = this.listProposals('archived', 50).find((card) => {
+        if (card.status !== 'rejected' || card.suggestedTarget !== target) return false;
+        const cardNorm = normalizeMemoryText(card.content);
+        if (cardNorm === normalized) return true;
+        return normalized.length >= 12 && jaccard(bigrams(cardNorm), grams) >= 0.85;
+      });
+      if (rejectedMatch) {
+        return {
+          queuedInCandidates: false,
+          skipped: 'previously_rejected',
+          note: '用户先前已拒绝过相同或高度相似的提案，跳过重复提交。',
+        };
+      }
+    }
+
+    const cooldownMinutes =
+      this.store.readSettings().memoryProposalCooldownMinutes ?? DEFAULT_MEMORY_PROPOSAL_COOLDOWN_MINUTES;
+    if (isInteractive && !isProfileGeneration && input.sessionId && cooldownMinutes > 0) {
+      const nowMs = this.now().getTime();
+      const cooldownMs = cooldownMinutes * 60_000;
+      const lastAt = this.lastProposalAtBySession.get(input.sessionId);
+      if (lastAt !== undefined && nowMs - lastAt < cooldownMs) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((cooldownMs - (nowMs - lastAt)) / 1000));
+        return {
+          queuedInCandidates: false,
+          throttled: true,
+          retryAfterSeconds,
+          note: `本会话刚刚提交过记忆提案，为避免高频刷屏已触发冷却（剩余 ${retryAfterSeconds} 秒）；请先将零散结论记入 runtime/ 工作笔记，稍后再合并提议。`,
+        };
+      }
+    }
+
+    const { candidate, card, deduplicated } = this.proposeCandidate({
+      content,
+      source: input.source,
+      suggestedLayer: layer,
+      suggestedProject: input.suggestedProject,
+      suggestedTarget: target,
+      suggestedSection: section,
+      action,
+      evidence: input.evidence,
+    });
+    if (!deduplicated && isInteractive && !isProfileGeneration && input.sessionId) {
+      this.lastProposalAtBySession.set(input.sessionId, this.now().getTime());
+    }
+    return {
+      queuedInCandidates: true,
+      deduplicated,
+      candidate,
+      card,
+    };
+  }
+
+  /** Prevents back-to-back idle auto-distillation from firing on every rapid turn. */
+  shouldAutoDistillOnIdle(sessionId: string): boolean {
+    const cooldownMinutes =
+      this.store.readSettings().memoryProposalCooldownMinutes ?? DEFAULT_MEMORY_PROPOSAL_COOLDOWN_MINUTES;
+    if (cooldownMinutes <= 0) return true;
+    const lastAt = this.lastAutoDistillAtBySession.get(sessionId);
+    if (lastAt === undefined) return true;
+    return this.now().getTime() - lastAt >= cooldownMinutes * 60_000;
+  }
+
+  markAutoDistilled(sessionId: string): void {
+    this.lastAutoDistillAtBySession.set(sessionId, this.now().getTime());
   }
 
   promoteCandidate(candidateId: string, target: { layer: MemoryLayer; projectCwd?: string; content?: string }) {

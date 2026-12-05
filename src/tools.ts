@@ -125,6 +125,7 @@ function normalizeSuggestedTarget(rawTarget: string | undefined, workerWsKey?: s
 export function buildAutopilotTools(deps: {
   role: 'master' | 'worker' | 'triage' | 'distill' | 'consolidate';
   task?: Task;
+  sessionId?: string;
   triageSessionId?: string;
   store: AutopilotStore;
   router: SessionRouter;
@@ -189,26 +190,30 @@ export function buildAutopilotTools(deps: {
 
   const taskListTool = jsonTool(
     'autopilot_task_list',
-    'List tasks shared with Kanban, including live running state, column, model, skills, deliverables, schedule, and summary.',
+    'List Kanban tasks (with live running state, column, model, skills, deliverables, schedule, summary) AND unmanaged existing DSH sessions (which can be messaged directly via autopilot_task_send with sessionId).',
     {
       type: 'object',
       properties: {
         status: {
           type: 'string',
           enum: ['open', 'triage', 'active', 'waiting_user', 'done', 'paused'],
-          description: 'Optional filter. Defaults to all tasks.',
+          description: 'Optional filter for managed Kanban tasks. Defaults to all tasks.',
         },
       },
     },
     async (args) => {
       const status = asOptionalString(args.status) as TaskStatus | 'open' | undefined;
-      return { tasks: deps.router.listTaskViews(status ? { status } : undefined) };
+      const [tasks, unmanagedSessions] = [
+        deps.router.listTaskViews(status ? { status } : undefined),
+        await deps.router.listAllUnmanagedSessions(),
+      ];
+      return { tasks, unmanagedSessions };
     },
   );
 
   const workspaceListTool = jsonTool(
     'autopilot_workspace_list',
-    'Focus Slot tool: inspect registered workspaces and their current open tasks so Master can choose the best cwd or coordinate cross-workspace dependencies.',
+    'Focus Slot tool: inspect registered workspaces (including project profile hints), their current open tasks, and unmanaged sessions so Master can accurately match cwd per task/schedule or route to existing sessions.',
     {
       type: 'object',
       properties: {},
@@ -216,6 +221,7 @@ export function buildAutopilotTools(deps: {
     async () => {
       const openTasks = deps.router.listTaskViews({ status: 'open' });
       const workspaces = deps.router.listWorkspaces(openTasks);
+      const unmanaged = await deps.router.listAllUnmanagedSessions();
       const tasksByCwd = new Map<string, Array<{ id: string; title: string; column: string; summary: string }>>();
       for (const t of openTasks) {
         const norm = normalizeProjectCwd(t.cwd);
@@ -223,35 +229,61 @@ export function buildAutopilotTools(deps: {
         list.push({ id: t.id, title: t.title, column: t.column, summary: t.summary });
         tasksByCwd.set(norm, list);
       }
+      const sessionsByCwd = new Map<string, typeof unmanaged>();
+      const unmatchedSessions: typeof unmanaged = [];
+      const knownNorms = new Set(workspaces.map((ws) => normalizeProjectCwd(ws.path)));
+      for (const s of unmanaged) {
+        if (s.cwd) {
+          const norm = normalizeProjectCwd(s.cwd);
+          if (knownNorms.has(norm)) {
+            const list = sessionsByCwd.get(norm) ?? [];
+            list.push(s);
+            sessionsByCwd.set(norm, list);
+            continue;
+          }
+        }
+        unmatchedSessions.push(s);
+      }
       return {
         workspaces: workspaces.map((ws) => {
           const norm = normalizeProjectCwd(ws.path);
+          const wsSessions = sessionsByCwd.get(norm) ?? [];
           return {
             id: ws.id,
             path: ws.path,
             ...(ws.title ? { title: ws.title } : {}),
+            ...(ws.profileHint ? { profileHint: ws.profileHint } : {}),
             ...(ws.boardSummary ? { boardSummary: ws.boardSummary } : {}),
             tasks: tasksByCwd.get(norm) ?? [],
+            ...(wsSessions.length ? { unmanagedSessions: wsSessions } : {}),
           };
         }),
+        ...(unmatchedSessions.length ? { unmanagedSessions: unmatchedSessions } : {}),
       };
     },
   );
 
   const taskReadTool = jsonTool(
     'autopilot_task_read',
-    'Read the most recent clean user/assistant turns from a task worker session.',
+    'Read the most recent clean user/assistant turns from a managed task (by taskId) or any existing unmanaged DSH session (by sessionId).',
     {
       type: 'object',
       properties: {
-        taskId: { type: 'string' },
+        taskId: { type: 'string', description: 'Managed task ID (optional if sessionId is provided).' },
+        sessionId: { type: 'string', description: 'Target DSH session ID (works for both managed and unmanaged sessions).' },
         limit: { type: 'number', description: 'Number of recent turns (default 6).' },
       },
-      required: ['taskId'],
     },
     async (args) => {
       const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.min(20, args.limit) : 6;
-      return deps.router.readTaskTail(asString(args.taskId, 'taskId'), limit);
+      const taskId = asOptionalString(args.taskId);
+      const sessionId = asOptionalString(args.sessionId);
+      if (taskId && deps.store.getTask(taskId)) {
+        return deps.router.readTaskTail(taskId, limit);
+      }
+      const targetSessionId = sessionId ?? taskId;
+      if (!targetSessionId) throw new Error('Expected non-empty "taskId" or "sessionId"');
+      return deps.router.readSessionTail(targetSessionId, limit);
     },
   );
 
@@ -441,7 +473,9 @@ export function buildAutopilotTools(deps: {
             ? `来自子任务「${deps.task.title}」提议`
             : '来自总管助理提议');
 
-      const { candidate, card, deduplicated } = deps.memory.proposeCandidate({
+      const result = deps.memory.proposeFromAgent({
+        sessionId: deps.sessionId ?? deps.task?.sessionId,
+        role: deps.role as 'master' | 'worker' | 'distill' | 'consolidate',
         content,
         source,
         suggestedLayer,
@@ -451,13 +485,10 @@ export function buildAutopilotTools(deps: {
         action,
         evidence,
       });
-      deps.router.notifyExternalChange('memory-candidate');
-      return {
-        queuedInCandidates: true,
-        deduplicated,
-        candidate,
-        ...(card ? { card } : {}),
-      };
+      if (result.queuedInCandidates && !result.deduplicated) {
+        deps.router.notifyExternalChange('memory-candidate');
+      }
+      return result;
     },
   );
 
@@ -558,14 +589,14 @@ export function buildAutopilotTools(deps: {
     workspaceListTool,
     jsonTool(
       'autopilot_task_create',
-      'Create a tracked task with its own isolated DSH session, honoring explicit or verbal model/cwd/skills/priority overrides. When the user does not specify cwd, select the best matching workspace path from the workspace list.',
+      'Create a tracked task with its own isolated DSH session, honoring explicit or verbal model/cwd/skills/priority overrides. When creating multiple tasks or schedules in one conversation, select the best matching cwd independently for EACH item based on its own domain/workspace profile — NEVER reuse the previous item cwd by inertia.',
       {
         type: 'object',
         properties: {
           title: { type: 'string', description: 'Short human-readable task/session title.' },
-          prompt: { type: 'string', description: 'Initial instruction for the isolated worker session.' },
+          prompt: { type: 'string', description: 'Self-contained initial instruction for the isolated worker session (worker cannot see Master chat history).' },
           description: { type: 'string', description: 'Optional detailed Markdown background/acceptance notes.' },
-          cwd: { type: 'string', description: 'Working directory for the worker session (auto-choose from workspace list if user did not specify).' },
+          cwd: { type: 'string', description: 'Exact working directory path from the registered workspace list, chosen independently for THIS specific task/schedule (never blindly copy a previous task cwd).' },
           deadline: { type: 'string', description: 'Optional ISO-8601 deadline.' },
           nextNudgeAt: { type: 'string', description: 'Optional ISO-8601 one-shot follow-up or snooze time.' },
           snoozeAction: {
@@ -664,23 +695,30 @@ export function buildAutopilotTools(deps: {
     ),
     jsonTool(
       'autopilot_task_send',
-      'Route a follow-up message or new material to an existing task worker session.',
+      'Route a follow-up message or instruction to an existing managed Kanban task (via taskId) OR directly to any existing unmanaged DSH session (via sessionId) without forcing takeover.',
       {
         type: 'object',
         properties: {
-          taskId: { type: 'string', description: 'Target task ID.' },
+          taskId: { type: 'string', description: 'Target managed task ID (optional if sessionId is provided).' },
+          sessionId: { type: 'string', description: 'Target existing DSH session ID (supports sending directly into unmanaged sessions without taking them over).' },
           text: { type: 'string', description: 'Instruction or update to send.' },
           mode: { type: 'string', enum: ['queue', 'steer'], description: 'Delivery mode (default "queue").' },
         },
-        required: ['taskId', 'text'],
+        required: ['text'],
       },
       async (args) => {
-        const task = await deps.router.sendToTask(
-          asString(args.taskId, 'taskId'),
-          asString(args.text, 'text'),
-          args.mode === 'steer' ? 'steer' : 'queue',
-        );
-        return { task };
+        const taskId = asOptionalString(args.taskId);
+        const sessionId = asOptionalString(args.sessionId);
+        const text = asString(args.text, 'text');
+        const mode = args.mode === 'steer' ? 'steer' : 'queue';
+
+        if (taskId && deps.store.getTask(taskId)) {
+          const task = await deps.router.sendToTask(taskId, text, mode);
+          return { task, sent: true, managed: true, sessionId: task.sessionId, mode };
+        }
+        const targetSessionId = sessionId ?? taskId;
+        if (!targetSessionId) throw new Error('Expected non-empty "taskId" or "sessionId"');
+        return deps.router.sendToExistingSession(targetSessionId, text, mode);
       },
     ),
     jsonTool(

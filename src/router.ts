@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import { MasterContextSync } from './context-sync.ts';
 import type { EventInbox } from './inbox.ts';
 import type { MemoryManager } from './memory.ts';
@@ -39,11 +40,31 @@ import type {
   TaskStatus,
   TaskView,
   TriageVerdict,
+  UnmanagedSessionSummary,
   WorkspaceProfileStatus,
   WorkspaceSummary,
 } from './types.ts';
 
 const DISTILL_TRANSCRIPT_MAX_CHARS = 14_000;
+
+function extractProfileHint(content: string): string | undefined {
+  const cleaned = content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+  if (!cleaned) return undefined;
+  const locMatch = /(?:^|\r?\n)##\s*项目定位\s*\r?\n([\s\S]*?)(?=\r?\n#{1,6}\s+|$)/.exec(cleaned);
+  const block = (locMatch?.[1] ?? cleaned).trim();
+  const line = block
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('<!--') && !l.startsWith('>'));
+  if (!line) return undefined;
+  const plain = line
+    .replace(/^[-*•]\s+/, '')
+    .replace(/[`*_]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain || /待\s*AI\s*协作沉淀|待补充/.test(plain)) return undefined;
+  return plain.length > 96 ? `${plain.slice(0, 95).trimEnd()}…` : plain;
+}
 
 export interface TranscriptTurn {
   role: string;
@@ -207,6 +228,7 @@ export class SessionRouter {
       memory: options.memory,
       listWorkspaces: (tasks) => this.listWorkspaces(tasks),
       listOpenTasks: () => this.listTaskViews({ status: 'open' }),
+      listUnmanagedSessions: () => this.listUnmanagedSessions(),
       now: options.now,
       config: options.contextSync,
     });
@@ -355,6 +377,11 @@ export class SessionRouter {
       if (task.column === 'needs_you') count.needsYou++;
       counts.set(cwd, count);
     }
+    const profileHints = new Map<string, string>();
+    for (const profile of this.options.memory.dual.readWorkspaceProfiles()) {
+      const hint = extractProfileHint(profile.content);
+      if (hint) profileHints.set(profile.workspaceId, hint);
+    }
     const masterNormalized = normalizeProjectCwd(this.options.masterCwd);
     const seen = new Set<string>();
     const out: WorkspaceSummary[] = [];
@@ -375,15 +402,171 @@ export class SessionRouter {
         if (count.needsYou) summaryParts.push(`${count.needsYou} 待处理`);
         if (later > 0) summaryParts.push(`${later} 排期/分诊`);
       }
+      const profileHint = profileHints.get(projectKeyForCwd(normalized));
 
       out.push({
         id: ws.id,
         path: ws.path,
         ...(ws.title ? { title: ws.title } : {}),
+        ...(profileHint ? { profileHint } : {}),
         ...(summaryParts.length ? { boardSummary: summaryParts.join(', ') } : {}),
       });
     }
     return out;
+  }
+
+  /** Resolves an explicit or fuzzy workspace reference (path, title, id, or basename) to a registered cwd. */
+  resolveWorkspaceCwd(rawCwd?: string): string {
+    const settings = this.options.store.readSettings();
+    const trimmed = rawCwd?.trim();
+    if (!trimmed) return settings.defaultCwd || this.options.defaultCwd;
+
+    const registered = this.listWorkspaces([]);
+    const looksLikePath =
+      trimmed.startsWith('/') ||
+      trimmed.startsWith('~') ||
+      /^[A-Za-z]:[/\\]/.test(trimmed) ||
+      trimmed.includes('/') ||
+      trimmed.includes('\\');
+
+    if (looksLikePath) {
+      const norm = normalizeProjectCwd(trimmed);
+      const exact = registered.find((ws) => normalizeProjectCwd(ws.path) === norm);
+      return exact ? exact.path : trimmed;
+    }
+
+    const lower = trimmed.toLowerCase();
+    const byId = registered.find((ws) => ws.id.toLowerCase() === lower);
+    if (byId) return byId.path;
+    const byTitle = registered.filter((ws) => ws.title?.trim().toLowerCase() === lower);
+    if (byTitle.length === 1) return byTitle[0]!.path;
+    const byBase = registered.filter((ws) => basename(normalizeProjectCwd(ws.path)).toLowerCase() === lower);
+    if (byBase.length === 1) return byBase[0]!.path;
+
+    return trimmed;
+  }
+
+  private isInternalSessionId(sessionId: string): boolean {
+    return sessionId === this.masterSessionId || isTriageSessionId(sessionId) || isDistillSessionId(sessionId);
+  }
+
+  private resolveWorkspacePathById(workspaceId?: string): string | undefined {
+    if (!workspaceId?.trim()) return undefined;
+    const raw = this.options.ctx.workspaceRegistry.list?.() ?? [];
+    const matched = raw.find((ws) => ws.id === workspaceId);
+    return matched?.path?.trim() || undefined;
+  }
+
+  private extractAgentMeta(agent: DshAgent): { title?: string; cwd?: string } {
+    const title =
+      agent.displayTitle?.trim() ||
+      agent.title?.trim() ||
+      agent.session?.title?.trim() ||
+      undefined;
+    const cwd =
+      agent.cwd?.trim() ||
+      agent.session?.cwd?.trim() ||
+      this.resolveWorkspacePathById(agent.workspaceId ?? agent.session?.workspaceId);
+    return {
+      ...(title ? { title } : {}),
+      ...(cwd ? { cwd } : {}),
+    };
+  }
+
+  /** Synchronous list of live DSH sessions not managed by dsh-autopilot (for dashboard & Focus Slot). */
+  listUnmanagedSessions(): UnmanagedSessionSummary[] {
+    const liveAgents = this.options.ctx.agents.list?.() ?? [];
+    if (!liveAgents.length) return [];
+    const managedSessionIds = new Set(this.options.store.listTasks().map((t) => t.sessionId));
+    const out: UnmanagedSessionSummary[] = [];
+    for (const agent of liveAgents) {
+      if (!agent?.id || this.isInternalSessionId(agent.id) || managedSessionIds.has(agent.id)) continue;
+      const meta = this.extractAgentMeta(agent);
+      out.push({
+        sessionId: agent.id,
+        ...(meta.title ? { title: meta.title } : {}),
+        ...(meta.cwd ? { cwd: meta.cwd } : {}),
+        status: agent.status ?? 'idle',
+        managed: false,
+      });
+    }
+    return out.sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+  }
+
+  /** Async list of unmanaged DSH sessions, merging live agents with optional controller/persistence/schedule catalogs. */
+  async listAllUnmanagedSessions(): Promise<UnmanagedSessionSummary[]> {
+    const managedSessionIds = new Set(this.options.store.listTasks().map((t) => t.sessionId));
+    const byId = new Map<string, UnmanagedSessionSummary>();
+    for (const live of this.listUnmanagedSessions()) {
+      byId.set(live.sessionId, live);
+    }
+
+    const mergeEntry = (entry: {
+      id?: string;
+      sessionId?: string;
+      title?: string;
+      displayTitle?: string;
+      cwd?: string;
+      workspaceId?: string;
+      status?: string;
+      running?: boolean;
+    }) => {
+      const id = (entry.sessionId ?? entry.id ?? '').trim();
+      if (!id || this.isInternalSessionId(id) || managedSessionIds.has(id)) return;
+      const existing = byId.get(id);
+      const title = entry.displayTitle?.trim() || entry.title?.trim() || existing?.title;
+      const cwd = entry.cwd?.trim() || this.resolveWorkspacePathById(entry.workspaceId) || existing?.cwd;
+      const status = existing?.status ?? (entry.running ? 'running' : entry.status || 'idle');
+      byId.set(id, {
+        sessionId: id,
+        ...(title ? { title } : {}),
+        ...(cwd ? { cwd } : {}),
+        status,
+        managed: false,
+      });
+    };
+
+    try {
+      const listed = await this.options.ctx.sessionController.list?.();
+      if (Array.isArray(listed)) {
+        for (const item of listed) mergeEntry(item);
+      }
+    } catch {
+      // Optional runtime listing hook; ignore unsupported failures.
+    }
+
+    try {
+      const persistence = this.getOptionalSessionPersistence();
+      const persisted = await persistence?.list?.();
+      if (Array.isArray(persisted)) {
+        for (const item of persisted) mergeEntry(item);
+      }
+    } catch {
+      // Optional persistence listing hook; ignore unsupported failures.
+    }
+
+    try {
+      const svc = this.getOptionalScheduleService();
+      if (svc) {
+        for (const sched of await svc.catalog()) {
+          const sid = sched.target.kind === 'session' ? sched.target.sessionId : sched.lastDelivery?.targetSessionId;
+          if (sid && !byId.has(sid) && !this.isInternalSessionId(sid) && !managedSessionIds.has(sid)) {
+            const cwd = sched.target.kind !== 'session' ? sched.target.create?.cwd : undefined;
+            byId.set(sid, {
+              sessionId: sid,
+              title: sched.title,
+              ...(cwd ? { cwd } : {}),
+              status: sched.executionActive ? 'running' : 'idle',
+              managed: false,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore optional schedule service failures during session discovery.
+    }
+
+    return [...byId.values()].sort((a, b) => a.sessionId.localeCompare(b.sessionId));
   }
 
   compileMasterContext(triggerSignals?: string[]): CompiledMasterContext {
@@ -950,7 +1133,7 @@ export class SessionRouter {
     const settings = this.options.store.readSettings();
     const id = randomUUID().slice(0, 8);
     const sessionId = `autopilot-task-${id}`;
-    const cwd = input.cwd?.trim() || settings.defaultCwd || this.options.defaultCwd;
+    const cwd = this.resolveWorkspaceCwd(input.cwd);
     const model = input.model ?? settings.workerDefaultModel;
     const skills = input.skills ?? settings.enabledSkills;
     const startTriage = input.startMode === 'triage';
@@ -1135,10 +1318,15 @@ export class SessionRouter {
       entry.target.sessionId !== this.masterSessionId &&
       !this.options.store.getTaskBySession(entry.target.sessionId);
 
+    const targetSessionAgent =
+      entry.target.kind === 'session'
+        ? this.options.ctx.agents.get(entry.target.sessionId)
+        : undefined;
+    const targetSessionCwd = targetSessionAgent ? this.extractAgentMeta(targetSessionAgent).cwd : undefined;
     const targetCwd =
       entry.target.kind !== 'session' && entry.target.create?.cwd
         ? entry.target.create.cwd
-        : settings.defaultCwd || this.options.defaultCwd;
+        : targetSessionCwd || settings.defaultCwd || this.options.defaultCwd;
 
     if ((canReuseSession && entry.target.kind === 'session') || entry.status === 'ended') {
       const id = randomUUID().slice(0, 8);
@@ -1241,6 +1429,55 @@ export class SessionRouter {
     this.syncWorkspaceBoard(task.cwd);
     this.notifyExternalChange('task-sent');
     return this.getTaskView(task.id)!;
+  }
+
+  /**
+   * Sends a message directly to ANY existing DSH session:
+   * - If bound to a Kanban task, delegates to `sendToTask` to keep task/board state in sync.
+   * - If unmanaged (not taken over by dsh-autopilot), resolves it via `sessionController.resolveAgent`
+   *   and delivers directly via `sendToSession` WITHOUT decorating or adopting it into `tasks.json`.
+   */
+  async sendToExistingSession(
+    sessionId: string,
+    text: string,
+    mode: DshPromptMode = 'queue',
+  ): Promise<
+    | { sent: true; managed: true; sessionId: string; mode: DshPromptMode; task: TaskView }
+    | { sent: true; managed: false; sessionId: string; mode: DshPromptMode; title?: string; cwd?: string }
+  > {
+    const cleanId = sessionId.trim();
+    if (!cleanId) throw new Error('sessionId must be non-empty');
+    if (this.isInternalSessionId(cleanId)) {
+      const err = new Error(`Refused to route directly into internal autopilot session: ${cleanId}`) as Error & {
+        status?: number;
+      };
+      err.status = 400;
+      throw err;
+    }
+
+    const managedTask = this.options.store.getTaskBySession(cleanId);
+    if (managedTask) {
+      const task = await this.sendToTask(managedTask.id, text, mode);
+      return { sent: true, managed: true, sessionId: cleanId, mode, task };
+    }
+
+    const resolved = await this.options.ctx.sessionController.resolveAgent(cleanId);
+    if ('error' in resolved) {
+      const err = new Error(`Session not found: ${cleanId}`) as Error & { status?: number };
+      err.status = 404;
+      throw err;
+    }
+
+    await this.sendToSession(cleanId, text, mode);
+    const meta = this.extractAgentMeta(resolved.agent);
+    return {
+      sent: true,
+      managed: false,
+      sessionId: cleanId,
+      mode,
+      ...(meta.title ? { title: meta.title } : {}),
+      ...(meta.cwd ? { cwd: meta.cwd } : {}),
+    };
   }
 
   async answerTaskOption(taskId: string, option: string): Promise<TaskView> {
@@ -1390,6 +1627,45 @@ export class SessionRouter {
     const agent = await this.ensureSession(task.sessionId, task.cwd, task.title);
     const turns = extractTurns(agent.session.snapshotEvents());
     return { task: this.getTaskView(task.id)!, turns: turns.slice(-Math.max(1, limit)) };
+  }
+
+  async readSessionTail(
+    sessionId: string,
+    limit = 6,
+  ): Promise<
+    | { managed: true; sessionId: string; task: TaskView; turns: TranscriptTurn[] }
+    | { managed: false; sessionId: string; title?: string; cwd?: string; status: string; turns: TranscriptTurn[] }
+  > {
+    const cleanId = sessionId.trim();
+    if (!cleanId) throw new Error('sessionId must be non-empty');
+    if (isTriageSessionId(cleanId) || isDistillSessionId(cleanId)) {
+      const err = new Error(`Internal ephemeral session cannot be read: ${cleanId}`) as Error & { status?: number };
+      err.status = 400;
+      throw err;
+    }
+
+    const managedTask = this.options.store.getTaskBySession(cleanId);
+    if (managedTask) {
+      const tail = await this.readTaskTail(managedTask.id, limit);
+      return { managed: true, sessionId: cleanId, ...tail };
+    }
+
+    const resolved = await this.options.ctx.sessionController.resolveAgent(cleanId);
+    if ('error' in resolved) {
+      const err = new Error(`Session not found: ${cleanId}`) as Error & { status?: number };
+      err.status = 404;
+      throw err;
+    }
+    const meta = this.extractAgentMeta(resolved.agent);
+    const turns = extractTurns(resolved.agent.session.snapshotEvents());
+    return {
+      managed: false,
+      sessionId: cleanId,
+      ...(meta.title ? { title: meta.title } : {}),
+      ...(meta.cwd ? { cwd: meta.cwd } : {}),
+      status: resolved.agent.status ?? 'idle',
+      turns: turns.slice(-Math.max(1, limit)),
+    };
   }
 
   async sendToMaster(
@@ -1613,7 +1889,10 @@ export class SessionRouter {
       const events = agent.session.snapshotEvents();
       this.telemetry.ingestSessionEvents(events);
       this.telemetry.persist();
-      if (this.options.memory.hasExternalDistiller()) await this.distillPending(undefined, agent.id);
+      if (this.options.memory.hasExternalDistiller() && this.options.memory.shouldAutoDistillOnIdle(agent.id)) {
+        const res = await this.distillPending(undefined, agent.id);
+        if (res.sessionsChecked > 0) this.options.memory.markAutoDistilled(agent.id);
+      }
       return;
     }
 
@@ -1675,6 +1954,9 @@ export class SessionRouter {
       await this.drainInbox();
     }
 
-    if (this.options.memory.hasExternalDistiller()) await this.distillPending(undefined, agent.id);
+    if (this.options.memory.hasExternalDistiller() && this.options.memory.shouldAutoDistillOnIdle(agent.id)) {
+      const res = await this.distillPending(undefined, agent.id);
+      if (res.sessionsChecked > 0) this.options.memory.markAutoDistilled(agent.id);
+    }
   }
 }

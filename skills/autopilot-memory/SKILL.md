@@ -53,12 +53,13 @@ description: >-
 
 1. **恢复优先 + 索引先行（Restore & Index First）**
    - 主管：本轮无 `[Autopilot Context]` 且涉及查进度/派单/选区时，先 `autopilot_context_sync`；涉及 30 天内旧项目或历史知识时，先 `autopilot_memory_find` 看目录/搜关键词，再用原生读文件工具按需读 `absPath`，严禁凭印象猜。
-   - Worker：开工或续跑前，先 `autopilot_memory_find(track: "all")` 检查本区 `board.md`、`scratchpad.md`、`rules.md` 与 `knowledge/`，严禁盲目覆写已有进度。
+   - Worker：开工或续跑前，先 `autopilot_memory_find(track: "all")` 检查本区 `board.md`、`plans/<task_id>.md`、`scratchpad.md`、`rules.md` 与 `knowledge/`，严禁盲目覆写已有进度。
 2. **2-Action 落盘规则（防长上下文遗忘）**
    - Worker 每完成 **2 次**高信息量探索（读多份源码、查接口文档、跑对比实验），立刻将关键结论要点写入 `scratchpad.md`，防止上下文变长或压缩后丢失原始发现。
-3. **Read Before Decide & Update After Act**
-   - 做架构选型、跨区调度、或改动核心约束前，先重读本区 `rules.md` / `profile.md` 与 `board.md` / `dispatch_state.md`；
-   - 每完成一个阶段、遇到阻塞、或准备交付时，立刻更新 `board.md` / `dispatch_state.md` 并调用 `autopilot_report`。
+3. **Read Before Decide & 核实勾选与完工校验（Update & Verify After Act）**
+   - **主动重读计划（软要求）**：Worker 在**进入新阶段、做架构/方案决策、报错换方案重试、或长对话推进多步前**，主动用原生读文件工具重读本任务的 `plans/<task_id>.md` 及本区 `rules.md` / `profile.md` / `board.md`（总管对应重读 `dispatch_state.md`），防止上下文拉长后遗忘目标或跑偏；
+   - **核实后再打 `[x]`（软要求）**：更新 `plans/<task_id>.md` 清单时，**必须实际验证每项结果（跑测试、查输出、核对文件）后再勾选 `[x]`**；未完成或未经核实的条目一律保持 `[ ]`。只有当该阶段所有待办已核实、清单无遗漏 `[ ]` 时，才把该阶段标为 `complete`（跳过或延期的条目在清单外注明原因）；
+   - **交付前阶段全完成自检（软要求）**：每完成一个阶段或遇到阻塞时更新 `plans/<task_id>.md` 与 `board.md`；调用 `autopilot_report(status: "done")` 交付前，先重读 `plans/<task_id>.md` 校验是否仍有未完成阶段或未勾选 `[ ]` 项，全部核实闭环后再汇报完成。
 4. **3-Strike 错误协议 → 长期记忆回流闭环**
    - 同一报错最多尝试 **3 种不同思路**，每次在 `scratchpad.md` 错误表记录“报错 + 尝试 + 结论”：第 1 次诊断根因修复 → 第 2 次换方案（**禁止重复同一失败动作**）→ 第 3 次重审前置假设 → 连续 3 次失败后立即调 `autopilot_report(status: "blocked")` 升级找用户并附上已试方案。
    - **踩坑回流触发器**：一旦攻克非显而易见且未来会话大概率会再踩的坑，立刻先用 `autopilot_memory_find` 查重，再调 `autopilot_memory_propose`（带根因、规避方案与 `evidence`）提议入 `rules.md` 或 `knowledge/`。

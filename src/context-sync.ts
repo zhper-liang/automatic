@@ -4,6 +4,7 @@ import {
   compileMasterContext,
   formatSettingsSummary,
   formatTaskLine,
+  formatUnmanagedSessionLine,
   formatWorkspaceLines,
   type WorkspaceBoardDigest,
 } from './prompts.ts';
@@ -15,6 +16,7 @@ import type {
   MasterContextSyncConfig,
   MasterContextSyncResult,
   TaskView,
+  UnmanagedSessionSummary,
   WorkspaceSummary,
 } from './types.ts';
 
@@ -76,6 +78,7 @@ interface LiveMasterSnapshot {
   workspaceBoards: WorkspaceBoardDigest[];
   expandedTasks: TaskView[];
   foldedLaterCount: number;
+  unmanagedSessions: UnmanagedSessionSummary[];
   pendingCandidatesCount: number;
   memoryIndexSummary: string;
   sectionHashes: {
@@ -83,6 +86,7 @@ interface LiveMasterSnapshot {
     dispatchState: string;
     workspaces: Record<string, string>;
     tasks: Record<string, string>;
+    unmanagedSessions: Record<string, string>;
     foldedLaterCount: string;
     pendingCount: string;
     memoryIndexSummary: string;
@@ -95,6 +99,7 @@ interface DeliveredDigest {
   sectionHashes: LiveMasterSnapshot['sectionHashes'];
   memoryFileHashes: Map<string, string>;
   taskLines: Map<string, string>;
+  unmanagedSessionLines: Map<string, string>;
   workspaceEntries: Map<string, { label: string; summaryLine: string; board?: WorkspaceBoardDigest }>;
   pendingCandidatesCount: number;
   foldedLaterCount: number;
@@ -105,6 +110,7 @@ export interface MasterContextSyncDeps {
   memory: MemoryManager;
   listWorkspaces: (openTasks?: TaskView[]) => WorkspaceSummary[];
   listOpenTasks: () => TaskView[];
+  listUnmanagedSessions?: () => UnmanagedSessionSummary[];
   now: () => Date;
   config?: MasterContextSyncConfig;
 }
@@ -255,6 +261,7 @@ export class MasterContextSync {
       workspaceHashes[norm] = sha256(
         JSON.stringify({
           title: ws.title ?? '',
+          profileHint: ws.profileHint ?? '',
           boardSummary: ws.boardSummary ?? '',
           board: boardDigest?.content ?? '',
         }),
@@ -276,6 +283,12 @@ export class MasterContextSync {
       taskHashes[task.id] = sha256(formatTaskLine(task));
     }
 
+    const unmanagedSessions = this.deps.listUnmanagedSessions?.() ?? [];
+    const unmanagedSessionHashes: Record<string, string> = {};
+    for (const session of unmanagedSessions) {
+      unmanagedSessionHashes[session.sessionId] = sha256(formatUnmanagedSessionLine(session));
+    }
+
     const pendingCandidatesCount = Math.max(
       this.deps.memory.listCandidates().length,
       this.deps.memory.listProposals('pending').length,
@@ -290,6 +303,7 @@ export class MasterContextSync {
       dispatchState: sha256(dispatchState),
       workspaces: workspaceHashes,
       tasks: taskHashes,
+      unmanagedSessions: unmanagedSessionHashes,
       foldedLaterCount: String(foldedLaterCount),
       pendingCount: String(pendingCandidatesCount),
       memoryIndexSummary: sha256(memoryIndexSummary),
@@ -310,6 +324,7 @@ export class MasterContextSync {
       workspaceBoards,
       expandedTasks,
       foldedLaterCount,
+      unmanagedSessions,
       pendingCandidatesCount,
       memoryIndexSummary,
       sectionHashes,
@@ -357,6 +372,7 @@ export class MasterContextSync {
       bundledSkillsBlock,
       openTasks: live.expandedTasks,
       foldedLaterCount: live.foldedLaterCount,
+      unmanagedSessions: live.unmanagedSessions,
       settings: live.settings,
       workspaces: live.workspaces,
       dispatchState: live.dispatchState,
@@ -424,12 +440,15 @@ export class MasterContextSync {
     const taskLines = new Map<string, string>();
     for (const t of live.expandedTasks) taskLines.set(t.id, formatTaskLine(t));
 
+    const unmanagedSessionLines = new Map<string, string>();
+    for (const s of live.unmanagedSessions) unmanagedSessionLines.set(s.sessionId, formatUnmanagedSessionLine(s));
+
     const boardByNorm = new Map(live.workspaceBoards.map((b) => [normalizeProjectCwd(b.path), b]));
     const workspaceEntries = new Map<string, { label: string; summaryLine: string; board?: WorkspaceBoardDigest }>();
     for (const ws of live.workspaces) {
       const norm = normalizeProjectCwd(ws.path);
       const label = ws.title && ws.title !== ws.path ? `${ws.title} (${ws.path})` : ws.path;
-      const summaryLine = ws.boardSummary ? `- ${label} — ${ws.boardSummary}` : `- ${label}`;
+      const summaryLine = formatWorkspaceLines([ws]);
       workspaceEntries.set(norm, { label, summaryLine, board: boardByNorm.get(norm) });
     }
 
@@ -447,6 +466,7 @@ export class MasterContextSync {
           sectionHashes: live.sectionHashes,
           memoryFileHashes,
           taskLines,
+          unmanagedSessionLines,
           workspaceEntries,
           pendingCandidatesCount: live.pendingCandidatesCount,
           foldedLaterCount: live.foldedLaterCount,
@@ -465,6 +485,7 @@ export class MasterContextSync {
         memoryBlock: '', // Only the dynamic dashboard is sent in the tail.
         openTasks: live.expandedTasks,
         foldedLaterCount: live.foldedLaterCount,
+        unmanagedSessions: live.unmanagedSessions,
         settings: live.settings,
         workspaces: live.workspaces,
         dispatchState: live.dispatchState,
@@ -559,6 +580,22 @@ export class MasterContextSync {
     }
     if (taskDeltaLines.length) {
       deltaParts.push('### 任务变更', ...taskDeltaLines);
+    }
+
+    // Unmanaged session diffs
+    const unmanagedDeltaLines: string[] = [];
+    for (const [sid, hash] of Object.entries(live.sectionHashes.unmanagedSessions)) {
+      if (prev!.sectionHashes.unmanagedSessions[sid] === hash) continue;
+      const tag = sid in prev!.sectionHashes.unmanagedSessions ? '[更新]' : '[新增]';
+      unmanagedDeltaLines.push(`${tag} ${unmanagedSessionLines.get(sid)!}`);
+    }
+    for (const sid of Object.keys(prev!.sectionHashes.unmanagedSessions)) {
+      if (!(sid in live.sectionHashes.unmanagedSessions)) {
+        unmanagedDeltaLines.push(`- [已关闭/接管] session=${sid}`);
+      }
+    }
+    if (unmanagedDeltaLines.length) {
+      deltaParts.push('### 未接管会话变更', ...unmanagedDeltaLines);
     }
 
     if (!deltaParts.length) {

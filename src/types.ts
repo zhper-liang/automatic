@@ -78,6 +78,8 @@ export interface AutopilotSettings {
   autoSelectWorkspace?: boolean;
   enabledSkills?: string[];
   memorySkillEnabled?: boolean;
+  /** Per-session cooldown in minutes between interactive memory proposals (default 600 = 10h; 0 disables). */
+  memoryProposalCooldownMinutes?: number;
   wakeMasterOnWorkerDone: boolean;
 }
 
@@ -85,7 +87,17 @@ export interface WorkspaceSummary {
   id: string;
   path: string;
   title?: string;
+  /** Compact 1-line project positioning extracted from long_term/workspaces/<ws>/profile.md. */
+  profileHint?: string;
   boardSummary?: string;
+}
+
+export interface UnmanagedSessionSummary {
+  sessionId: string;
+  title?: string;
+  cwd?: string;
+  status: string;
+  managed: false;
 }
 
 export interface CompiledMasterContext {
@@ -555,14 +567,32 @@ export interface DshToolSpec {
   ) => Promise<unknown>;
 }
 
+export interface DshSessionListEntry {
+  readonly id?: string;
+  readonly sessionId?: string;
+  readonly title?: string;
+  readonly displayTitle?: string;
+  readonly cwd?: string;
+  readonly workspaceId?: string;
+  readonly status?: string;
+  readonly running?: boolean;
+}
+
 export interface DshAgent {
   readonly id: string;
   readonly status?: 'idle' | 'running' | string;
+  readonly title?: string;
+  readonly displayTitle?: string;
+  readonly cwd?: string;
+  readonly workspaceId?: string;
   readonly model?: {
     current(): Readonly<ModelSelectionSpec> | undefined;
     select(selection: Readonly<ModelSelectionSpec>): void;
   };
   readonly session: {
+    readonly title?: string;
+    readonly cwd?: string;
+    readonly workspaceId?: string;
     snapshotEvents(): readonly DshSessionEvent[];
   };
   readonly ctx: {
@@ -617,6 +647,7 @@ export interface DshContext {
   };
   readonly sessionPersistence?: {
     stat?(sessionId: string): Promise<unknown>;
+    list?(): Promise<readonly DshSessionListEntry[]> | readonly DshSessionListEntry[];
   };
   readonly workspaceRegistry: {
     create(cwd: string): Promise<{ id: string }>;
@@ -628,6 +659,7 @@ export interface DshContext {
     resolveAgent(sessionId: string): Promise<{ agent: DshAgent } | { error: { code: string; message?: string } }>;
     create(options: { sessionId: string; workspaceId: string; agentPreset?: string }): Promise<unknown>;
     rename(options: { sessionId: string; title: string }): Promise<unknown>;
+    list?: () => Promise<readonly DshSessionListEntry[]> | readonly DshSessionListEntry[];
     prompt?: (request: DshSessionPromptRequest, signal: AbortSignal) => Promise<unknown>;
     selectModel?: (request: ModelSelectionSpec & { sessionId: string }) => Promise<{ selected: ModelSelectionSpec }>;
     modelCatalog?: () => Promise<unknown>;

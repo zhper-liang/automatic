@@ -66,6 +66,7 @@ export function createAutopilot(ctx: DshContext, config: AutopilotConfig): Autop
       buildAutopilotTools({
         role,
         task,
+        sessionId,
         triageSessionId: role === 'triage' ? sessionId : undefined,
         store,
         router,

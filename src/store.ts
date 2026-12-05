@@ -10,13 +10,23 @@ import type {
   TaskStatus,
 } from './types.ts';
 
+export const DEFAULT_MEMORY_PROPOSAL_COOLDOWN_MINUTES = 600;
+
 const DEFAULT_SETTINGS: AutopilotSettings = {
   autoSelectWorkspace: true,
   wakeMasterOnWorkerDone: false,
   triageEnabled: true,
   memorySkillEnabled: true,
+  memoryProposalCooldownMinutes: DEFAULT_MEMORY_PROPOSAL_COOLDOWN_MINUTES,
   enabledSkills: [...DEFAULT_ENABLED_SKILLS],
 };
+
+function normalizeCooldownMinutes(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.min(24 * 60, Math.round(value));
+  }
+  return DEFAULT_MEMORY_PROPOSAL_COOLDOWN_MINUTES;
+}
 
 /** Strips `undefined` keys recursively so writes conform strictly to lossless JSON. */
 export function stripUndefined<T>(value: T): T {
@@ -103,6 +113,7 @@ export class AutopilotStore {
       wakeMasterOnWorkerDone: parsed.wakeMasterOnWorkerDone === true,
       triageEnabled: parsed.triageEnabled !== false,
       memorySkillEnabled: parsed.memorySkillEnabled !== false,
+      memoryProposalCooldownMinutes: normalizeCooldownMinutes(parsed.memoryProposalCooldownMinutes),
       enabledSkills: Array.isArray(parsed.enabledSkills) ? [...parsed.enabledSkills] : [...DEFAULT_ENABLED_SKILLS],
     });
   }
@@ -123,6 +134,7 @@ export class AutopilotStore {
       wakeMasterOnWorkerDone: current.wakeMasterOnWorkerDone === true,
       triageEnabled: current.triageEnabled !== false,
       memorySkillEnabled: current.memorySkillEnabled !== false,
+      memoryProposalCooldownMinutes: normalizeCooldownMinutes(current.memoryProposalCooldownMinutes),
       enabledSkills: Array.isArray(current.enabledSkills) ? [...(current.enabledSkills as string[])] : [...DEFAULT_ENABLED_SKILLS],
     });
     atomicWriteFile(this.settingsFile, JSON.stringify(next, null, 2) + '\n', this.cache);

@@ -10,23 +10,23 @@
 | 模块 / 功能 | 文件位置 | 职责简述 | 状态 |
 | :--- | :--- | :--- | :--- |
 | **插件入口与生命周期** | [src/index.ts](../src/index.ts) | 导出 `name`、`inject`、`apply(ctx, config)`、`createAutopilot` 与模板辅助函数；用 `ctx.effect` 与 `ctx.inject(['webServer'])` 挂载路由及热重载卸载；启动时补齐工作区 0-Token 骨架并保持已有总管懒加载 | ✅ 已实现 |
-| **核心领域类型与 DSH 契约** | [src/types.ts](../src/types.ts) | 5 列 `Task`/`TaskView`、`AutopilotSettings`（含 `memorySkillEnabled` / `triageModel` / `memoryModel`）、`BootstrapStatus`、日程历史与清理契约、KV 遥测/同步类型与 DSH 鸭子类型契约 | ✅ 已实现 |
-| **会话路由、定时融合与提炼调度** | [src/router.ts](../src/router.ts) | `SessionRouter`：总管冻结前缀接入、O(1) `getMasterTelemetrySummary()`、托管会话过滤广播 SSE、原子 `createScheduledTask` 与 `adoptNativeSchedule`、0-Token `getBootstrapStatus/runBootstrap`、一次性分诊（`autopilot-triage-*`）与提炼/整理会话调度 | ✅ 已实现 |
+| **核心领域类型与 DSH 契约** | [src/types.ts](../src/types.ts) | 5 列 `Task`/`TaskView`、`AutopilotSettings`（含 `memorySkillEnabled` / `memoryProposalCooldownMinutes` / `triageModel` / `memoryModel`）、`UnmanagedSessionSummary`、`BootstrapStatus`、日程历史与清理契约、KV 遥测/同步类型与 DSH 鸭子类型契约 | ✅ 已实现 |
+| **会话路由、定时融合与提炼调度** | [src/router.ts](../src/router.ts) | `SessionRouter`：总管冻结前缀接入、工作区画像定位摘要与模糊匹配、`listUnmanagedSessions/sendToExistingSession/readSessionTail`（直发未接管会话不强行接管）、O(1) `getMasterTelemetrySummary()`、托管会话过滤广播 SSE、原子 `createScheduledTask` 与 `adoptNativeSchedule`、0-Token `getBootstrapStatus/runBootstrap`、一次性分诊（`autopilot-triage-*`）与提炼/整理会话调度 | ✅ 已实现 |
 | **原生日程解析与表单契约** | [src/schedule.ts](../src/schedule.ts) | `parseRrule`、`isOneShotSchedule`、`formatScheduleRule`、`formatRelativeScheduleTime`、`COMMON_TIMEZONES`、`scheduleToFormDraft` 与 `buildScheduleTimingPayload`（支持保留复杂 RRULE、精确时区解析与跳过不存在的月度日期） | ✅ 已实现 |
 | **KV-Safe 冻结与尾部增量引擎** | [src/context-sync.ts](../src/context-sync.ts) | Phase 1 `MasterContextSync`：两次压缩/重开间字节级冻结 `systemPrompt`；长期记忆变更与 Layer 2 面板走尾部 Full Snapshot / Hash Delta / 0 字节跳过；提供无副作用 `previewFrozenContext()` | ✅ 已实现 |
 | **总管 KV 缓存与前缀遥测** | [src/telemetry.ts](../src/telemetry.ts) | Phase 0 可观测性基线：记录 `systemPrompt.section` 单轮求值峰值与字节变更归因、解析多厂商缓存命中率、统计分诊拦截数并落盘 `runtime/orchestrator/kv_telemetry.json` | ✅ 已实现 |
 | **一次性巡检分诊协调器** | [src/triage.ts](../src/triage.ts) | Phase 2 `TriageCoordinator`：心跳/Inbox 路由至便宜模型一次性分诊会话，`NO_ACTION` 零污染主管历史，支持纯文本回退解析与错误降级 | ✅ 已实现 |
 | **内置技能自动加载与注册** | [src/skills.ts](../src/skills.ts) | 自动扫描包内 `skills/<name>/SKILL.md`、响应式注册至 DSH 全局 `/` 技能目录、由独立开关 `memorySkillEnabled` 控制总管与 Worker 提示词注入 | ✅ 已实现 |
-| **提示词与上下文模板** | [src/prompts.ts](../src/prompts.ts) | `compileMasterContext`、`buildWorkerPrompt`、`buildTriagePrompt`、`buildDistillPrompt`、`buildConsolidationPrompt`、`buildWorkspaceProfileProposalPrompt`；引导总管优先创建绑定看板的定时任务 | ✅ 已实现 |
-| **HTTP + SSE 桥接与全量路由** | [src/bridge.ts](../src/bridge.ts) | `AutopilotBridge`：`/api/autopilot/*` 同源 REST + SSE（含信任围栏）、`/bootstrap`、`/telemetry`、`/memory/{files,file,file/rename,search,git/history,git/diff,git/revert,tidy,consolidate,context-preview,audit,workspace-profile,distill}` 与原生日程代理（含 `/schedules/:id/history`、`/schedules/:id/adopt`、`DELETE /schedules/inactive`） | ✅ 已实现 |
+| **提示词与上下文模板** | [src/prompts.ts](../src/prompts.ts) | `compileMasterContext`、`buildWorkerPrompt`、`buildTriagePrompt`、`buildDistillPrompt`、`buildWorkspaceProfileProposalPrompt`；强化逐项独立匹配工作区与未接管会话直发路由 | ✅ 已实现 |
+| **HTTP + SSE 桥接与全量路由** | [src/bridge.ts](../src/bridge.ts) | `AutopilotBridge`：`/api/autopilot/*` 同源 REST + SSE（含信任围栏）、`/sessions`（未接管会话查询/读尾流/直发）、`/bootstrap`、`/telemetry`、`/memory/{files,file,file/rename,search,git/history,git/diff,git/revert,tidy,consolidate,context-preview,audit,workspace-profile,distill}` 与原生日程代理（含 `/schedules/:id/history`、`/schedules/:id/adopt`、`DELETE /schedules/inactive`） | ✅ 已实现 |
 | **FileMemo 校验缓存与并发锁** | [src/filememo.ts](../src/filememo.ts) | `FileMemoCache`（stat + SHA-256 字节校验 + `readParsed` 解析结果缓存）、`atomicWriteFile` 与 `withFileLock` 并发锁 | ✅ 已实现 |
 | **双轨文件记忆与 Git 审计回退** | [src/dual-memory.ts](../src/dual-memory.ts) | `DualMemoryStore`：0-Token `ensureWorkspaceScaffold()` + `<!-- autopilot:template -->` 占位判定；无 Git 优雅降级启动；`long_term/` 自动 Git commit（提交失败自动回滚防重复追加）+ 3 秒缓存脏改动审计 + 单文件/整库版本回退；`runtime/` `board.md` 自动投影与文件增删改名 | ✅ 已实现 |
 | **旧版记忆无损迁移** | [src/legacy-memory.ts](../src/legacy-memory.ts) | 将旧 `memory/` 正式记忆、笔记和候选无损迁入 `long_term/` 与 `inbox/`，保留条目 ID 与时间戳；仅在 Git 提交与提案落盘均成功后清理旧目录，缺 Git 时保留原目录待下次重试 | ✅ 已实现 |
 | **记忆条目规范与精确替换** | [src/memory-items.ts](../src/memory-items.ts) | 记忆条目 ID/时间戳注释块解析、行级精确替换与章节层级精确校验 | ✅ 已实现 |
 | **会话日志与分批提炼游标** | [src/session-journal.ts](../src/session-journal.ts) | 总管与 Worker 完整对话增量写入 JSONL、防重复写入、长对话分批提炼与乱序回执持久化，重启仅重试未完成批次 | ✅ 已实现 |
-| **记忆管理与智能整理** | [src/memory.ts](../src/memory.ts) | `MemoryManager`：中文二元分词 + 英文词元双轨搜索、短 TTL 视图缓存、提案审批/归档恢复、`tidyMemories()` 详细报告与运行态体检、隔离会话 AI 智能整理与免 Key 提炼 | ✅ 已实现 |
+| **记忆管理与智能整理** | [src/memory.ts](../src/memory.ts) | `MemoryManager`：中文二元分词 + 英文词元双轨搜索、短 TTL 视图缓存、`proposeFromAgent` 防刷屏门禁（10 小时会话冷却 / 近似去重 / 已存在与历史拒绝跳过）、提案审批/归档恢复、`tidyMemories()` 详细报告与运行态体检、隔离会话 AI 智能整理与免 Key 提炼 | ✅ 已实现 |
 | **持久化存储** | [src/store.ts](../src/store.ts) | `AutopilotStore`：带 `FileMemoCache` 缓存的 `tasks.json` / `settings.json` 原子存取 | ✅ 已实现 |
-| **4 精简记忆/同步工具与调度工具** | [src/tools.ts](../src/tools.ts) | 收敛为 4 个记忆/同步工具（`autopilot_context_sync`、`autopilot_memory_find`、`autopilot_runtime_write`、精确章节层级校验的 `autopilot_memory_propose`）+ 支持 `schedule` 绑定的 `autopilot_task_create` 及分诊裁决工具 | ✅ 已实现 |
+| **4 精简记忆/同步工具与调度工具** | [src/tools.ts](../src/tools.ts) | 收敛为 4 个记忆/同步工具（`autopilot_context_sync`、`autopilot_memory_find`、`autopilot_runtime_write`、带防刷屏冷却与精确章节校验的 `autopilot_memory_propose`）+ 支持 `schedule` 绑定的 `autopilot_task_create`、支持未接管 `sessionId` 直发/读尾流的 `autopilot_task_send/read` 及分诊裁决工具 | ✅ 已实现 |
 | **确定性心跳守门员引擎** | [src/heartbeat.ts](../src/heartbeat.ts) | `HeartbeatEngine`：0-Token 看板推迟唤醒穿透 `quietHours`、运行中 Worker 忙碌保护、启动 5s 补偿、一次性 `nextNudgeAt` 清空、`wake_worker` 自动拉起与手动 `nudge()` | ✅ 已实现 |
 | **Event Inbox 队列** | [src/inbox.ts](../src/inbox.ts) | `EventInbox`：`inbox.json` 持久队列、`dedupeKey` 去重、串行批量消费 | ✅ 已实现 |
 | **外部事件与记忆投递 CLI** | [scripts/autopilot-push.mjs](../scripts/autopilot-push.mjs) | 零依赖 Node CLI（`autopilot-push` / `npm run push`），基于编译产物 `lib/index.js` 支持本地写文件（写入同一待审区）或 HTTP 直投运行中 DSH | ✅ 已实现 |
@@ -39,7 +39,7 @@
 | **原生设置页（设置 → 自动挡）** | [AutopilotSettingsSection.tsx](../src/client/components/AutopilotSettingsSection.tsx) | DSH 原生分组圆角卡片与开关，集中管理工作区调度、4 角色模型、`autopilot-memory` 开关、并入的双轨权限说明、0-Token 一键初始化自检与工作区 `profile.md` 画像操作 | ✅ 已实现 |
 | **记忆中心与上下文预览** | [MemoryHub.tsx](../src/client/components/MemoryHub.tsx)、[MemoryContextPanel.tsx](../src/client/components/MemoryContextPanel.tsx) | 统一轨道/工作区筛选与双轨全文检索、`React.memo` 文件树与状态隔离 `.md` 编辑器、核心文件保护重命名/删除、懒加载 Git 历史与单文件/整库回退、整理体检/AI 整理提案、归档恢复与冻结上下文预览 | ✅ 已实现 |
 | **双轨记忆与自压缩技能包** | [skills/autopilot-memory/SKILL.md](../skills/autopilot-memory/SKILL.md)、[examples.md](../skills/autopilot-memory/examples.md)、[templates/](../skills/autopilot-memory/templates/) | 面向总管与 Worker 的标准 Agent Skill（注册进 DSH 技能表且默认开启）：4 工具速查、双轨分流、5 条纪律、原生压缩前后自瘦身规则、5 份模板（含 `rules.md`）与正反例 | ✅ 已实现 |
-| **自动化单测** | [test/autopilot.test.ts](../test/autopilot.test.ts)、[test/client-bundle.test.ts](../test/client-bundle.test.ts) | 33 组自动化单测覆盖后端全链路、Phase 0–4、旧记忆迁移、无 Git 降级、审批回滚幂等、0-Token 骨架、RRULE 解析、日程采纳/历史/清理、性能护栏、打包后 React 组件挂载全路由交互、`node_modules` 沙箱与 CLI | ✅ 已实现 |
+| **自动化单测** | [test/autopilot.test.ts](../test/autopilot.test.ts)、[test/client-bundle.test.ts](../test/client-bundle.test.ts) | 34 组自动化单测覆盖后端全链路、Phase 0–4、旧记忆迁移、无 Git 降级、审批回滚幂等、0-Token 骨架、RRULE 解析、日程采纳/历史/清理、未接管会话直发与提案冷却、性能护栏、打包后 React 组件挂载全路由交互、`node_modules` 沙箱与 CLI | ✅ 已实现 |
 | **挂载示例** | [cordis.patch.example.yml](../cordis.patch.example.yml) | DSH profile 挂载模板 | ✅ 已实现 |
 
 ---
