@@ -7,7 +7,7 @@
 - id: dsh-autopilot
   name: "@zhper-liang/dsh-autopilot"
   config:
-    # Plain folder storing tasks.json, settings.json, inbox.json, and memory/
+    # Plain folder storing tasks.json, settings.json, inbox.json, long_term/, runtime/, and inbox/
     stateDir: ~/.dsh/autopilot
 
     # Fixed session ID for your main coordinator chat
@@ -39,8 +39,8 @@
     #   provider: deepseek-official
     #   model: deepseek-chat
 
-    # Phase 3/4: Model used for workspace profile.md generation & DSH-native ephemeral memory distillation
-    # (Can also be picked directly from the Kanban Defaults drawer or Memory Hub top bar)
+    # Model used for workspace profile.md generation & DSH-native ephemeral memory distillation
+    # (Can also be picked directly from Settings -> Autopilot)
     # memoryModel:
     #   provider: deepseek-official
     #   model: deepseek-chat

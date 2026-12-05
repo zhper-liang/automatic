@@ -22,7 +22,7 @@
   <img src="https://img.shields.io/badge/DeepSeek_Harness-%3E%3D%200.2.2--rc.5-6366F1?style=flat-square" alt="DSH 0.2.2-rc.5+" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D%2022.19-10B981?style=flat-square&logo=node.js&logoColor=white" alt="Node 22.19+" />
   <img src="https://img.shields.io/badge/Runtime_Deps-0-0F172A?style=flat-square" alt="Zero Runtime Dependencies" />
-  <img src="https://img.shields.io/badge/Tests-33%2F33_Passing-22C55E?style=flat-square" alt="33 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-38%2F38_Passing-22C55E?style=flat-square" alt="38 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -228,9 +228,9 @@ npm run push -- --candidate "训练日志统一归档在 /data/logs" --layer pro
 | 指标 | 说明 |
 | :--- | :--- |
 | **外部运行时依赖** | **`0`**（纯 Node 内置模块 + 复用 DSH 壳 React & `--dsw-*` 主题变量） |
-| **分发包体积** | 仅 **18 个文件 / ~181 kB**（预编译纯 ESM `lib/index.js` + 浏览器包 `lib/client.js` + `skills/`） |
+| **分发包体积** | 仅 **19 个文件 / ~193 kB**（预编译纯 ESM `lib/index.js` + 浏览器包 `lib/client.js` + `skills/`） |
 | **安全与隔离边界** | `/api/autopilot/*` 强制走 DSH 信任围栏；`long_term/` 独立 Git 仓审计回滚（无 Git 可降级启动）；`flock` + 原子写防并发损坏 |
-| **热重载与稳定性** | 全面使用 Cordis 4 `ctx.effect` 清理生命周期；**33 组自动化全链路单测**（含 `node_modules` 脱离 `src/` 沙箱与打包 React 组件挂载验证） |
+| **热重载与稳定性** | 全面使用 Cordis 4 `ctx.effect` 清理生命周期；**38 组自动化全链路与不变量单测**（含 `node_modules` 脱离 `src/` 沙箱与打包 React 组件挂载验证） |
 
 <details>
 <summary><strong>展开查看项目目录结构与本地开发命令</strong></summary>
@@ -288,7 +288,7 @@ automatic/                            # 仓库目录（npm 包名: @zhper-liang/
 # 按锁文件安装开发依赖
 npm ci
 
-# 一键运行严格类型检查 + 双端构建 + 全部 33 组自动化单测
+# 一键运行严格类型检查 + 架构不变量 Lint + 双端构建 + 全部自动化单测
 npm run check
 ```
 
@@ -301,18 +301,14 @@ npm run check
 | 文档 | 内容亮点 |
 | :--- | :--- |
 | [变更日志 (CHANGELOG.md)](./CHANGELOG.md) | 各版本（v0.5.0 → v0.6.0）核心新特性、视觉重构与修复明细 |
-| [部署与使用指南 (GUIDE.md)](./docs/GUIDE.md) | 挂载方式、0-Token 初始化、4 角色模型、自动化融合、KV 遥测排查、记忆中心工作流与 CLI 外部投递 |
-| [产品需求 (PRD.md)](./docs/PRD.md) | Hub-and-Spoke 产品定位、Non-Goals 边界与 v0.3 → v0.6 完整演进 |
-| [KV-Safe 与记忆技能规范 (MEMORY_SKILL_AND_KV.md)](./docs/MEMORY_SKILL_AND_KV.md) | Phase 0–4 实装细则：压缩间冻结、一次性分诊、项目 `profile.md`、4 工具与技能纪律 |
-| [双轨记忆定稿 (MEMORY_CONTEXT.md)](./docs/MEMORY_CONTEXT.md) | `long_term/` × `runtime/` × `inbox/` 目录规范、权限矩阵与工程避坑 |
-| [系统架构 (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | 双端分层架构、三级唤醒数据流、隐身内部会话与原生自动化融合边界 |
+| [部署与使用指南 (GUIDE.md)](./docs/GUIDE.md) | 挂载方式、`cordis.patch.yml` 覆盖、KV 遥测排查、CLI 外部投递与开发命令 |
+| [系统架构 (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | Hub-and-Spoke 三级唤醒漏斗、Non-Goals、KV-Safe 冻结依据、双轨记忆与性能边界 |
 | [开发规范 (CONVENTIONS.md)](./docs/CONVENTIONS.md) | DSH `0.2.2-rc.5` 运行时铁律、并发安全约束与提交门禁 |
 | [更新与发版指南 (RELEASE.md)](./docs/RELEASE.md) | GitHub Actions CI/CD 自动化发版、版本升级 5 步流、本机 DSH 更新与回滚排障 |
-| [代码与模块索引 (INDEX.md)](./docs/INDEX.md) | 一分钟定位全部源码、技能包与运行时落盘目录 |
 
 ## 反馈与贡献
 
-报告问题时请附上 DeepSeek Harness 和 Node.js 版本、复现步骤及相关报错。提交代码前，请在仓库根目录依次运行 `npm run typecheck`、`npm run build` 和 `npm test`。[提交 Issue](https://github.com/zhper-liang/automatic/issues)
+报告问题时请附上 DeepSeek Harness 和 Node.js 版本、复现步骤及相关报错。提交代码前，请在仓库根目录运行 `npm run check`（依次执行 `typecheck`、`lint`、`build` 与 `test`）。[提交 Issue](https://github.com/zhper-liang/automatic/issues)
 
 ---
 

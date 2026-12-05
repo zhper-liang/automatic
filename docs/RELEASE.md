@@ -50,19 +50,19 @@ flowchart LR
 > **重要分支约定**：公开仓库的 `origin/main` 对应清理过早期历史的公开分支 **`codex/public-main`**。本地 `main` 保留了完整开发历史，**严禁直接 `git push origin main` 强推或直接 merge 到 `origin/main`**，请按以下第 4 步用 `cherry-pick` 同步公开提交。
 
 ### 第 1 步：本地修改并跑通全量门禁
-修改 `src/`、`skills/` 或 `scripts/` 后，执行统一门禁命令（会自动跑 `tsc --noEmit`、重新打包 `lib/index.js` 与 `lib/client.js`、并跑完 33 组单测）：
+修改 `src/`、`skills/` 或 `scripts/` 后，执行统一门禁命令（会自动跑 `tsc --noEmit`、不变量与文档链接检查 `npm run lint`、重新打包 `lib/index.js` 与 `lib/client.js`、并跑完全部自动化单测）：
 
 ```sh
 npm run check
 ```
 
 ### 第 2 步：升级版本号并同步更新版本标记
-1. 修改版本号（例如补丁升级 `0.5.1 → 0.5.2`，不自动打 tag 方便后续先校验）：
+1. 修改版本号（例如补丁升级 `0.6.0 → 0.6.1`，不自动打 tag 方便后续先校验）：
    ```sh
    npm version patch --no-git-tag-version
    ```
    （如是功能更新可用 `minor`，破坏性升级可用 `major`。）
-2. 若在顶部徽章展示当前版本，顺手更新 [README.md](../README.md) 与 [README.en.md](../README.en.md) 中的版本徽章（如 `v0.5.2`）；若改动了模块或开发规范，同步检查 [INDEX.md](./INDEX.md) 与 [CONVENTIONS.md](./CONVENTIONS.md)。
+2. 若在顶部徽章展示当前版本，顺手更新 [README.md](../README.md)、[README.en.md](../README.en.md) 与 [CHANGELOG.md](../CHANGELOG.md)。
 3. 再次运行门禁确认产物与版本完全对齐：
    ```sh
    npm run check

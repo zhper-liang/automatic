@@ -22,7 +22,7 @@
   <img src="https://img.shields.io/badge/DeepSeek_Harness-%3E%3D%200.2.2--rc.5-6366F1?style=flat-square" alt="DSH 0.2.2-rc.5+" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D%2022.19-10B981?style=flat-square&logo=node.js&logoColor=white" alt="Node 22.19+" />
   <img src="https://img.shields.io/badge/Runtime_Deps-0-0F172A?style=flat-square" alt="Zero Runtime Dependencies" />
-  <img src="https://img.shields.io/badge/Tests-33%2F33_Passing-22C55E?style=flat-square" alt="33 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-38%2F38_Passing-22C55E?style=flat-square" alt="38 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -228,9 +228,9 @@ npm run push -- --candidate "Training logs always live under /data/logs" --layer
 | Metric | Detail |
 | :--- | :--- |
 | **Runtime Dependencies** | **`0`** (Node built-ins only + host-provided React & DSH `--dsw-*` theme tokens) |
-| **Package Footprint** | **18 files / ~181 kB** tarball (prebuilt pure-ESM `lib/index.js` + `lib/client.js` + `skills/`) |
+| **Package Footprint** | **19 files / ~193 kB** tarball (prebuilt pure-ESM `lib/index.js` + `lib/client.js` + `skills/`) |
 | **Security & Concurrency** | DSH trust fence on `/api/autopilot/*`; isolated Git audit on `long_term/` (graceful startup without Git); `flock` + atomic writes |
-| **Lifecycle & Verification** | Leak-free Cordis 4 `ctx.effect` teardown; **33 automated end-to-end tests** (including `node_modules` sandbox & mounted client bundle tests) |
+| **Lifecycle & Verification** | Leak-free Cordis 4 `ctx.effect` teardown; **38 automated end-to-end & invariant tests** (including `node_modules` sandbox & mounted client bundle tests) |
 
 <details>
 <summary><strong>Expand Repository Layout & Local Dev Commands</strong></summary>
@@ -288,7 +288,7 @@ automatic/                            # Repository root (npm package: @zhper-lia
 # Install development dependencies from the lockfile
 npm ci
 
-# Run typecheck, host+client build, and all 33 automated tests
+# Run typecheck, architectural lint, host+client build, and all automated tests
 npm run check
 ```
 
@@ -298,23 +298,19 @@ npm run check
 
 ## Documentation
 
-> Note: Detailed engineering specs under `docs/` are currently authored in Chinese.
+> Note: Detailed engineering docs under `docs/` are currently authored in Chinese.
 
 | Document | Highlights |
 | :--- | :--- |
 | [Changelog (CHANGELOG.md)](./CHANGELOG.md) | Release notes from v0.5.0 through v0.6.0 |
-| [Deployment & Usage Guide (GUIDE.md)](./docs/GUIDE.md) | Mounting profiles, 0-token init, 4-role models, Automation integration, Memory Hub & CLI push |
-| [Product Requirements (PRD.md)](./docs/PRD.md) | Hub-and-Spoke positioning, Non-Goals & v0.3 → v0.6 evolution |
-| [KV-Safe & Memory Skill Spec (MEMORY_SKILL_AND_KV.md)](./docs/MEMORY_SKILL_AND_KV.md) | Phase 0–4 spec: frozen prefix, ephemeral triage, `profile.md`, 4 tools & skill discipline |
-| [Dual-Track Memory Spec (MEMORY_CONTEXT.md)](./docs/MEMORY_CONTEXT.md) | `long_term/` × `runtime/` × `inbox/` layout, permission matrix & engineering pitfalls |
-| [System Architecture (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | Dual-end layering, 3-tier wakeup flow, invisible internal sessions & Automation fusion |
+| [Deployment & Usage Guide (GUIDE.md)](./docs/GUIDE.md) | Mounting profiles, `cordis.patch.yml` overrides, KV telemetry checks, CLI push & dev commands |
+| [System Architecture (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | 3-tier wakeup funnel, Non-Goals, KV-Safe prefix freezing, dual-track memory & performance bounds |
 | [Engineering Conventions (CONVENTIONS.md)](./docs/CONVENTIONS.md) | DSH `0.2.2-rc.5` runtime invariants, concurrency safety & release gates |
 | [Update & Release Playbook (RELEASE.md)](./docs/RELEASE.md) | GitHub Actions CI/CD, 5-step release workflow, local DSH upgrade & rollback guide |
-| [Code & Module Index (INDEX.md)](./docs/INDEX.md) | 1-minute map of every source module, bundled skill & runtime state directory |
 
 ## Feedback and Contributions
 
-When reporting a bug, include your DeepSeek Harness and Node.js versions, steps to reproduce, and relevant errors. Before opening a pull request, run `npm run typecheck`, `npm run build`, and `npm test` from the repository root. [Open an issue](https://github.com/zhper-liang/automatic/issues)
+When reporting a bug, include your DeepSeek Harness and Node.js versions, steps to reproduce, and relevant errors. Before opening a pull request, run `npm run check` (`typecheck`, `lint`, `build`, and `test`) from the repository root. [Open an issue](https://github.com/zhper-liang/automatic/issues)
 
 ---
 
