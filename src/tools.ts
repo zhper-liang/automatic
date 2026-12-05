@@ -15,6 +15,48 @@ import type {
   TaskStatus,
 } from './types.ts';
 
+/**
+ * Enforces DSH's strict lossless JSON contract (`isJsonValue`):
+ * - Omits `undefined` object properties instead of leaking `{ k: undefined }`.
+ * - Rejects `NaN`, `Infinity`, circular references, non-plain class instances, functions, symbols, and BigInts.
+ */
+export function toLosslessJsonValue(value: unknown, seen = new WeakSet<object>(), path = '$'): unknown {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error(`Non-finite number at ${path} is not valid DSH lossless JSON`);
+    }
+    return value;
+  }
+  if (typeof value !== 'object') {
+    throw new Error(`Unsupported value type "${typeof value}" at ${path} for DSH lossless JSON`);
+  }
+  if (seen.has(value)) {
+    throw new Error(`Circular reference at ${path} is not valid DSH lossless JSON`);
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item, idx) => toLosslessJsonValue(item, seen, `${path}[${idx}]`));
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      const ctorName = (value as { constructor?: { name?: string } }).constructor?.name ?? 'Object';
+      throw new Error(`Non-plain instance "${ctorName}" at ${path} is not valid DSH lossless JSON`);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue;
+      out[k] = toLosslessJsonValue(v, seen, `${path}.${k}`);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function jsonTool(
   name: string,
   description: string,
@@ -29,7 +71,10 @@ function jsonTool(
       schema: { type: 'object', additionalProperties: true },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
-    execute: (args) => execute((args && typeof args === 'object' ? args : {}) as Record<string, unknown>),
+    execute: async (args) => {
+      const raw = await execute((args && typeof args === 'object' ? args : {}) as Record<string, unknown>);
+      return toLosslessJsonValue(raw);
+    },
   };
 }
 

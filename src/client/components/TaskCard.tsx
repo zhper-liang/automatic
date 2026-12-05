@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { clientStore } from '../store.ts';
 import type { NativePendingItem, SnoozeAction, TaskView } from '../types.ts';
+import { DshSwitch } from './DshPrimitives.tsx';
 import {
   AlertIcon,
   CheckIcon,
@@ -239,14 +240,14 @@ export function TaskCard({
               </button>
             ))}
           </div>
-          <label className="ap-check-label" style={{ fontSize: 11 }}>
-            <input
-              type="checkbox"
-              checked={snoozeAction === 'wake_worker'}
-              onChange={(e) => setSnoozeAction(e.target.checked ? 'wake_worker' : 'notify')}
-            />
+          <div className="ap-check-label" style={{ fontSize: 11, justifyContent: 'space-between' }}>
             <span>到点自动拉起子会话执行</span>
-          </label>
+            <DshSwitch
+              checked={snoozeAction === 'wake_worker'}
+              onChange={(checked) => setSnoozeAction(checked ? 'wake_worker' : 'notify')}
+              ariaLabel="到点自动拉起子会话执行"
+            />
+          </div>
         </div>
       )}
     </article>

@@ -94,5 +94,5 @@ description: >-
 
 ## 模板与示例（按需查阅）
 
-- 标准模板：[templates/dispatch_state.md](./templates/dispatch_state.md)、[templates/board.md](./templates/board.md)、[templates/profile.md](./templates/profile.md)、[templates/scratchpad.md](./templates/scratchpad.md)
+- 标准模板：[templates/dispatch_state.md](./templates/dispatch_state.md)、[templates/board.md](./templates/board.md)、[templates/profile.md](./templates/profile.md)、[templates/rules.md](./templates/rules.md)、[templates/scratchpad.md](./templates/scratchpad.md)
 - 正反例对照：[examples.md](./examples.md)
