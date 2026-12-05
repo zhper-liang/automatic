@@ -304,8 +304,7 @@ npm run check
 | :--- | :--- |
 | [Changelog (CHANGELOG.md)](./CHANGELOG.md) | Release notes from v0.5.0 through v0.6.0 |
 | [Deployment & Usage Guide (GUIDE.md)](./docs/GUIDE.md) | Mounting profiles, `cordis.patch.yml` overrides, KV telemetry checks, CLI push & dev commands |
-| [System Architecture (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | 3-tier wakeup funnel, Non-Goals, KV-Safe prefix freezing, dual-track memory & performance bounds |
-| [Engineering Conventions (CONVENTIONS.md)](./docs/CONVENTIONS.md) | DSH `0.2.2-rc.5` runtime invariants, concurrency safety & release gates |
+| [Agent & Engineering Guide (AGENTS.md)](./AGENTS.md) | Verification gate, automated invariant checks, DSH runtime traps & release branch policy |
 | [Update & Release Playbook (RELEASE.md)](./docs/RELEASE.md) | GitHub Actions CI/CD, 5-step release workflow, local DSH upgrade & rollback guide |
 
 ## Feedback and Contributions

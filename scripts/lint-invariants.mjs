@@ -154,15 +154,12 @@ if (existsSync(clientBundlePath)) {
 }
 
 // 6. Markdown relative link & line-anchor integrity across repo docs & skills
-// Legacy docs/CONVENTIONS.md is kept intact pending user approval to replace with AGENTS.md.
-const LEGACY_FROZEN_DOCS = new Set(['docs/CONVENTIONS.md']);
 const mdFiles = walk(rootDir, (p) => p.endsWith('.md'));
 const mdLinkRe = /\[([^\]]*)\]\(([^)\s]+)\)/g;
 const imgSrcRe = /<img\b[^>]*\bsrc=['"]([^'"]+)['"]/g;
 
 for (const file of mdFiles) {
   const rel = relative(rootDir, file);
-  if (LEGACY_FROZEN_DOCS.has(rel)) continue;
   const content = readFileSync(file, 'utf8');
   const baseDir = dirname(file);
   const lines = content.split(/\r?\n/);

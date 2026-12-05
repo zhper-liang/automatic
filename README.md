@@ -302,8 +302,7 @@ npm run check
 | :--- | :--- |
 | [变更日志 (CHANGELOG.md)](./CHANGELOG.md) | 各版本（v0.5.0 → v0.6.0）核心新特性、视觉重构与修复明细 |
 | [部署与使用指南 (GUIDE.md)](./docs/GUIDE.md) | 挂载方式、`cordis.patch.yml` 覆盖、KV 遥测排查、CLI 外部投递与开发命令 |
-| [系统架构 (ARCHITECTURE.md)](./docs/ARCHITECTURE.md) | Hub-and-Spoke 三级唤醒漏斗、Non-Goals、KV-Safe 冻结依据、双轨记忆与性能边界 |
-| [开发规范 (CONVENTIONS.md)](./docs/CONVENTIONS.md) | DSH `0.2.2-rc.5` 运行时铁律、并发安全约束与提交门禁 |
+| [工程约束与代理指南 (AGENTS.md)](./AGENTS.md) | 提交门禁、自动化不变量检查、DSH 运行时陷阱与发版分支策略 |
 | [更新与发版指南 (RELEASE.md)](./docs/RELEASE.md) | GitHub Actions CI/CD 自动化发版、版本升级 5 步流、本机 DSH 更新与回滚排障 |
 
 ## 反馈与贡献
