@@ -576,6 +576,32 @@ export interface DshSessionListEntry {
   readonly workspaceId?: string;
   readonly status?: string;
   readonly running?: boolean;
+  readonly origin?: string;
+  readonly projections?: {
+    readonly values?: {
+      readonly title?: string | null;
+      readonly [key: string]: unknown;
+    };
+  };
+}
+
+export interface DshSessionPersistenceSnapshot {
+  readonly header?: {
+    readonly id?: string;
+    readonly cwd?: string;
+    readonly origin?: string;
+    readonly [key: string]: unknown;
+  };
+  readonly [key: string]: unknown;
+}
+
+export interface DshPeerScope {
+  readonly id?: string;
+  readonly principal?: {
+    readonly kind?: string;
+    readonly [key: string]: unknown;
+  };
+  readonly [key: string]: unknown;
 }
 
 export interface DshAgent {
@@ -593,6 +619,11 @@ export interface DshAgent {
     readonly title?: string;
     readonly cwd?: string;
     readonly workspaceId?: string;
+    readonly header?: {
+      readonly id?: string;
+      readonly cwd?: string;
+      readonly origin?: string;
+    };
     snapshotEvents(): readonly DshSessionEvent[];
   };
   readonly ctx: {
@@ -616,7 +647,8 @@ export interface DshAgent {
 export interface DshWebRoute {
   kind: 'exact' | 'prefix';
   path: string;
-  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+  auth?: 'required' | 'none';
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: DshPeerScope) => void | Promise<void>;
 }
 
 export interface DshWebServer {
@@ -645,21 +677,36 @@ export interface DshContext {
     get(sessionId: string): DshAgent | undefined;
     list?: () => DshAgent[];
   };
+  readonly modelController?: {
+    catalog(): Promise<unknown>;
+  };
+  readonly sessionTitle?: {
+    get(session: unknown): { readonly title?: string } | undefined;
+  };
   readonly sessionPersistence?: {
     stat?(sessionId: string): Promise<unknown>;
-    list?(): Promise<readonly DshSessionListEntry[]> | readonly DshSessionListEntry[];
+    list?():
+      | Promise<readonly (DshSessionListEntry | DshSessionPersistenceSnapshot)[]>
+      | readonly (DshSessionListEntry | DshSessionPersistenceSnapshot)[];
   };
   readonly workspaceRegistry: {
     create(cwd: string): Promise<{ id: string }>;
     list?: () => Array<{ id: string; path?: string; title?: string }>;
     pinSession?: (sessionId: string) => Promise<void>;
     unpinSession?: (sessionId: string) => Promise<void>;
+    archiveSession?: (sessionId: string, options?: { stopActivity?: boolean }) => Promise<unknown>;
   };
   readonly sessionController: {
     resolveAgent(sessionId: string): Promise<{ agent: DshAgent } | { error: { code: string; message?: string } }>;
-    create(options: { sessionId: string; workspaceId: string; agentPreset?: string }): Promise<unknown>;
+    create(options: { sessionId: string; workspaceId?: string; cwd?: string; agentPreset?: string }): Promise<unknown>;
     rename(options: { sessionId: string; title: string }): Promise<unknown>;
-    list?: () => Promise<readonly DshSessionListEntry[]> | readonly DshSessionListEntry[];
+    list?: (
+      request?: Record<string, unknown>,
+      signal?: AbortSignal,
+    ) =>
+      | Promise<readonly DshSessionListEntry[] | { readonly items: readonly DshSessionListEntry[] }>
+      | readonly DshSessionListEntry[]
+      | { readonly items: readonly DshSessionListEntry[] };
     prompt?: (request: DshSessionPromptRequest, signal: AbortSignal) => Promise<unknown>;
     selectModel?: (request: ModelSelectionSpec & { sessionId: string }) => Promise<{ selected: ModelSelectionSpec }>;
     modelCatalog?: () => Promise<unknown>;

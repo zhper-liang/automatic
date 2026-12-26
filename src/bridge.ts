@@ -9,6 +9,7 @@ import { isOpenTask, normalizeProjectCwd, stripUndefined, type AutopilotStore } 
 import type {
   AutopilotSettings,
   DshContext,
+  DshPeerScope,
   DshPromptMode,
   DshScheduleService,
   MemoryLayer,
@@ -39,7 +40,7 @@ function checkScheduleResult(result: unknown, allowMissing = false) {
 }
 
 export interface ConnectionLike {
-  admit?: (req: IncomingMessage) => { rejection?: number } | undefined;
+  admit?: (req: IncomingMessage) => { rejection?: number; peer?: DshPeerScope } | undefined;
   requestRejection?: (req: IncomingMessage) => number | undefined;
 }
 
@@ -89,18 +90,30 @@ function isDesktopRelayReferer(value: string): boolean {
 /**
  * Enforces DSH's request trust fence before any `/api/autopilot/*` route runs
  * (since `/api/autopilot` outranks `/api` in `webServer` longest-prefix dispatch).
+ * On DSH 0.3.x, `webServer` enforces `auth: 'required'` and passes the admitted `peer`
+ * directly to the route handler, so we skip redundant `connection.admit(req)` and enforce
+ * owner-only access on the admitted peer.
  */
 export function checkRequestTrust(
   req: IncomingMessage,
   getConnection?: () => ConnectionLike | undefined,
+  peer?: DshPeerScope,
 ): number | undefined {
+  if (peer !== undefined) {
+    if (peer.principal && peer.principal.kind !== 'owner') return 403;
+    return undefined;
+  }
+
   let connection: ConnectionLike | undefined;
   try {
     connection = getConnection?.();
     if (connection && typeof connection.admit === 'function') {
       const admission = connection.admit(req);
-      const status = admission && typeof admission === 'object' ? admission.rejection : undefined;
-      return status;
+      if (admission && typeof admission === 'object') {
+        if (admission.rejection !== undefined) return admission.rejection;
+        if (admission.peer?.principal && admission.peer.principal.kind !== 'owner') return 403;
+      }
+      return undefined;
     }
     if (connection && typeof connection.requestRejection === 'function') {
       return connection.requestRejection(req);
@@ -237,8 +250,8 @@ export class AutopilotBridge {
     }
   }
 
-  async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const rejected = checkRequestTrust(req, this.options.getConnection);
+  async handleHttp(req: IncomingMessage, res: ServerResponse, peer?: DshPeerScope): Promise<void> {
+    const rejected = checkRequestTrust(req, this.options.getConnection, peer);
     if (rejected !== undefined) {
       sendJson(res, rejected, { error: 'forbidden-or-unauthorized', status: rejected });
       return;
@@ -456,7 +469,14 @@ export class AutopilotBridge {
     const cwd = url.searchParams.get('cwd')?.trim() || router.defaultCwd;
 
     let models: unknown = null;
-    if (ctx.sessionController.modelCatalog) {
+    const modelController = getOptionalService(ctx, 'modelController');
+    if (modelController?.catalog) {
+      try {
+        models = await modelController.catalog();
+      } catch {
+        models = null;
+      }
+    } else if (ctx.sessionController.modelCatalog) {
       try {
         models = await ctx.sessionController.modelCatalog();
       } catch {

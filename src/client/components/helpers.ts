@@ -280,6 +280,15 @@ export function filterTasksForBoard(
 export const HIDDEN_MASTER_ROW_ATTR = 'data-autopilot-hidden-master-row';
 export const HIDDEN_MASTER_WS_ATTR = 'data-autopilot-hidden-master-ws';
 
+export function isHiddenAutopilotSession(sessionId: string, masterId: string): boolean {
+  return (
+    sessionId === masterId ||
+    sessionId.startsWith('autopilot-triage-') ||
+    sessionId.startsWith('autopilot-distill-') ||
+    sessionId.startsWith('autopilot-consolidate-')
+  );
+}
+
 export interface SidebarElementLike {
   tagName: string;
   textContent: string | null;
@@ -307,8 +316,9 @@ function isDedicatedMasterWorkspacePath(masterCwd?: string): string | null {
 
 function findMasterRowElement(anchor: SidebarElementLike): SidebarElementLike | null {
   const matched =
-    anchor.closest?.('li, [role="treeitem"], [role="listitem"], [data-session-id], button, a, [role="button"]') ??
-    null;
+    anchor.closest?.(
+      '[data-row-key^="session:"], li, [role="treeitem"], [role="listitem"], [data-session-id], button, a, [role="button"]',
+    ) ?? null;
   let row = matched ?? anchor.parentElement;
   if (!row || SIDEBAR_STOP_TAGS.has(row.tagName.toUpperCase())) return null;
   if (
@@ -322,6 +332,12 @@ function findMasterRowElement(anchor: SidebarElementLike): SidebarElementLike | 
   return SIDEBAR_STOP_TAGS.has(row.tagName.toUpperCase()) ? null : row;
 }
 
+function isNonSessionGroupChrome(el: SidebarElementLike): boolean {
+  const rowKey = el.getAttribute('data-row-key');
+  if (!rowKey) return false;
+  return rowKey.startsWith('workspace:') || rowKey.startsWith('overflow:');
+}
+
 function hasOtherVisibleSiblings(row: SidebarElementLike): boolean {
   const parent = row.parentElement;
   if (!parent) return false;
@@ -329,9 +345,29 @@ function hasOtherVisibleSiblings(row: SidebarElementLike): boolean {
     const child = parent.children[i];
     if (!child || child === row) continue;
     if (child.getAttribute(HIDDEN_MASTER_ROW_ATTR) === 'true') continue;
+    if (isNonSessionGroupChrome(child)) continue;
     return true;
   }
   return false;
+}
+
+function getWorkspaceHeaderText(group: SidebarElementLike): string | null {
+  for (let i = 0; i < group.children.length; i++) {
+    const child = group.children[i];
+    if (!child) continue;
+    const rowKey = child.getAttribute('data-row-key');
+    if (rowKey?.startsWith('workspace:')) {
+      return [
+        child.getAttribute('title') ?? '',
+        child.getAttribute('aria-label') ?? '',
+        child.textContent ?? '',
+      ]
+        .join(' ')
+        .trim()
+        .toLowerCase();
+    }
+  }
+  return null;
 }
 
 function findDedicatedWorkspaceGroup(row: SidebarElementLike, expectedBase: string): SidebarElementLike | null {
@@ -340,6 +376,11 @@ function findDedicatedWorkspaceGroup(row: SidebarElementLike, expectedBase: stri
   let cur = row.parentElement;
   for (let depth = 0; depth < 5 && cur; depth++) {
     if (SIDEBAR_STOP_TAGS.has(cur.tagName.toUpperCase())) break;
+    // DSH 0.3.x flat .groupSection: workspace header and session rows are direct siblings.
+    const headerText = getWorkspaceHeaderText(cur);
+    if (headerText !== null) {
+      return headerText.includes(expectedBase) ? cur : null;
+    }
     const totalText = (cur.textContent ?? '').trim().toLowerCase();
     const withoutRow = rowText ? totalText.replace(rowText, '').trim() : totalText;
     const titleAttr = (cur.getAttribute('title') ?? cur.getAttribute('aria-label') ?? '').toLowerCase();

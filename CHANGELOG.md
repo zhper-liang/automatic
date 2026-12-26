@@ -2,6 +2,27 @@
 
 All notable changes to **Automatic** (`@zhper-liang/dsh-autopilot`) are documented in this file.
 
+## [0.6.1] - 2026-12-26
+
+### Fixed
+- **DSH `0.3.0-rc.4` Host Compatibility**:
+  - Migrated model catalog lookup to `ctx.modelController.catalog()` with legacy `ctx.sessionController.modelCatalog()` fallback.
+  - Updated `sessionController.list({}, signal)` to unwrap `{ items }` and read titles from `projections.values.title`, normalized `sessionPersistence.list()` `SessionPersistenceSnapshot.header` entries, and updated `extractAgentMeta()` to read `ctx.sessionTitle.get(agent.session)?.title` and `agent.session.header.cwd` while filtering `subagent`/`side` origins and `autopilot-consolidate-*` internal sessions.
+  - Excluded routine `compaction/prune` and `compaction/start` events (and errored `compaction/end`) from compaction reset detection in `context-sync.ts` and `telemetry.ts` so Master's `systemPrompt` remains byte-frozen across prunes.
+  - Updated ephemeral internal session creation (`autopilot-{triage,distill,consolidate}-*`) to prefer `sessionController.create({ sessionId, cwd })` and cleanup to call `workspaceRegistry.archiveSession(sessionId, { stopActivity: true })` with legacy fallbacks.
+  - Updated `webServer` route handlers and `AutopilotBridge.handleHttp` to accept the admitted `peer` parameter, skip redundant `connection.admit(req)`, and reject non-owner peers with HTTP `403`.
+  - Froze per-session Worker static `systemPrompt` sections between true compaction resets (cleaning up on disposal) and moved section `order` to `910` to avoid colliding with `SECTION_ORDERS.FILE_REFERENCE = 900`.
+  - Treated disjoint camelCase DSH `TokenUsage.inputTokens` as uncached input tokens to avoid double-subtracting `cacheReadTokens` / `cacheWriteTokens`.
+- **DSH `0.3.0-rc.4` Client & Manifest Compatibility**:
+  - Updated `settings.section` to invoke the provided `{ close }` callback when opening memory files (with `document.dispatchEvent(Escape)` fallback).
+  - Moved `SessionRowHider` to the unconditionally mounted `sidebar.session.row.trailing` slot, added deterministic `[data-row-key="session:autopilot-*"]` CSS hiding (including `autopilot-consolidate-*`), and updated workspace-group sibling checks for the flattened `.groupSection` DOM.
+  - Added `resolveAutopilotEndpoint()` across `api.ts` and `store.ts` to support `<base href="./">` subpath reverse proxies and Electron Desktop `globalThis.__DSH_TRANSPORT__.streamBaseUrl`, including cross-origin `credentials: 'include'` and `EventSource({ withCredentials: true })`.
+  - Added `--dsh-frame-leading-clearance` header padding on `.ap-header`, portaled `GlobalOverlay` modals/toasts to `document.body` via `createPortal`, expanded native `schedules` sidebar hiding CSS to all 8 DSH locales, and moved the panel badge to `sidebar.panellist.trailing`.
+  - Removed `dsh.client.immediately: true` (conflicting with stage-1 boot and script isolation) and declared `engines.dsh: ">=0.2.2-rc.5"`.
+
+### Changed
+- Added invariant lint and test gates (`scripts/lint-invariants.mjs`, `test/invariants.test.ts`), pruned duplicate documentation, and added `AGENTS.md`.
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

@@ -5,6 +5,7 @@ import { CompassIcon, KanbanIcon } from './Icons.tsx';
 import {
   countNeedsYouTotal,
   hideMasterSidebarRow,
+  isHiddenAutopilotSession,
   parseNativePendingKey,
   selectNativePendingKey,
   type SidebarElementLike,
@@ -22,10 +23,18 @@ export function MasterPanelIcon({ size = 16 }: { size?: number }) {
   );
 }
 
-export function AutopilotPanelIcon({
-  size = 16,
+export function AutopilotPanelIcon({ size = 16 }: { size?: number }) {
+  return (
+    <span className="ap-icon-wrap" style={{ width: size, height: size }}>
+      <KanbanIcon size={size} />
+    </span>
+  );
+}
+
+export function AutopilotPanelTrailing({
+  wide = true,
   useSessionStatus,
-}: { size?: number } & DshGlobalSlotProps) {
+}: { wide?: boolean; active?: boolean } & DshGlobalSlotProps) {
   const tasks = useAutopilotStore((s) => s.snapshot?.tasks);
   const pendingKey = useSessionStatus ? useSessionStatus(selectNativePendingKey) : '';
 
@@ -35,10 +44,15 @@ export function AutopilotPanelIcon({
     return countNeedsYouTotal(list, nativePending);
   }, [pendingKey, tasks]);
 
+  if (count <= 0) return null;
+  const text = count > 99 ? '99+' : String(count);
   return (
-    <span className="ap-icon-wrap" style={{ width: size, height: size }}>
-      <KanbanIcon size={size} />
-      {count > 0 && <span className="ap-badge">{count > 99 ? '99+' : count}</span>}
+    <span
+      className={wide ? 'ap-badge' : 'ap-badge ap-badge-compact'}
+      data-autopilot-needs-you-badge=""
+      aria-label={`${text} 项待处理`}
+    >
+      {text}
     </span>
   );
 }
@@ -53,16 +67,23 @@ function MasterRowHider({ masterCwd }: { masterCwd?: string }) {
   return <span ref={anchorRef} data-autopilot-master-row-anchor="" style={{ display: 'none' }} />;
 }
 
+export function SessionRowHider({ sessionId }: { sessionId: string }) {
+  const hiddenCwd = useAutopilotStore((s) => {
+    const masterId = s.snapshot?.masterSessionId || 'autopilot-master';
+    if (!isHiddenAutopilotSession(sessionId, masterId)) return null;
+    return s.snapshot?.masterCwd || '';
+  });
+
+  if (hiddenCwd === null) return null;
+  return <MasterRowHider masterCwd={hiddenCwd || undefined} />;
+}
+
 export function SessionRowDot({ sessionId }: { sessionId: string }) {
   // Primitive selector returns a stable string so unchanged sidebar rows skip React re-renders.
   const rowKey = useAutopilotStore((s) => {
     const masterId = s.snapshot?.masterSessionId || 'autopilot-master';
-    if (
-      sessionId === masterId ||
-      sessionId.startsWith('autopilot-triage-') ||
-      sessionId.startsWith('autopilot-distill-')
-    ) {
-      return `hidden|${s.snapshot?.masterCwd || ''}`;
+    if (isHiddenAutopilotSession(sessionId, masterId)) {
+      return '';
     }
     const task = s.tasksBySession.get(sessionId);
     if (!task || task.column === 'done' || task.column === 'running') return '';
@@ -71,9 +92,6 @@ export function SessionRowDot({ sessionId }: { sessionId: string }) {
   });
 
   if (!rowKey) return null;
-  if (rowKey.startsWith('hidden|')) {
-    return <MasterRowHider masterCwd={rowKey.slice('hidden|'.length) || undefined} />;
-  }
 
   const sepIdx = rowKey.indexOf('|');
   const kind = sepIdx >= 0 ? rowKey.slice(0, sepIdx) : rowKey;

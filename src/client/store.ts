@@ -202,7 +202,8 @@ export class AutopilotClientStore {
   private connectSse(): void {
     if (this.disposed || typeof EventSource !== 'function') return;
     let errCount = 0;
-    const source = new EventSource('/api/autopilot/events');
+    const { url, crossOrigin } = api.resolveAutopilotEndpoint('/events');
+    const source = crossOrigin ? new EventSource(url, { withCredentials: true }) : new EventSource(url);
     this.eventSource = source;
 
     source.onopen = () => {

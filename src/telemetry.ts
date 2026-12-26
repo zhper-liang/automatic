@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isTrueCompactionEvent } from './context-sync.ts';
 import { atomicWriteFile } from './filememo.ts';
 import { stripUndefined } from './store.ts';
 import type {
@@ -179,13 +180,23 @@ function parseUsageFields(usage: Record<string, unknown>): {
     };
   }
 
-  // Anthropic / cacheRead+cacheWrite schema
+  // Anthropic / DSH TokenUsage / cacheRead+cacheWrite schema
   if (anthropicRead !== undefined || anthropicWrite !== undefined) {
     const cacheHitTokens = anthropicRead ?? 0;
     const cacheWriteTokens = anthropicWrite ?? 0;
-    // Detect whether rawInput already includes cached tokens (total >= read + write) vs Anthropic uncached-only input_tokens.
+    // DSH 0.3.x `TokenUsage` (`inputTokens` without raw snake_case/legacy total keys) defines
+    // `inputTokens`, `cacheReadTokens`, and `cacheWriteTokens` as disjoint counts.
+    const isDisjointDshUsage =
+      usage.inputTokens !== undefined &&
+      usage.input_tokens === undefined &&
+      usage.prompt_tokens === undefined &&
+      usage.promptTokens === undefined &&
+      usage.input === undefined;
+    // Detect whether rawInput already includes cached tokens (total >= read + write) vs uncached-only input.
     const rawIsTotal =
-      (usage.input_tokens === undefined && usage.cache_read_input_tokens === undefined) &&
+      !isDisjointDshUsage &&
+      usage.input_tokens === undefined &&
+      usage.cache_read_input_tokens === undefined &&
       rawInput !== undefined &&
       rawInput >= cacheHitTokens + cacheWriteTokens;
     const cacheMissTokens = rawIsTotal
@@ -248,6 +259,7 @@ class SessionDiagnosticsAccumulator {
   private readonly assistantMsgKeys = new Set<string>();
   private readonly usageKeys = new Set<string>();
   private readonly seenKeys = new Set<string>();
+  private readonly seenCompactionIds = new Set<string>();
   private readonly usageSamples: UsageCacheSample[] = [];
   private compactionEventsObserved = 0;
   private totalInputTokens = 0;
@@ -264,7 +276,7 @@ class SessionDiagnosticsAccumulator {
       const event = events[idx]!;
       if (typeof event.type === 'string' && event.type) {
         this.eventTypes.add(event.type);
-        if (/compact/i.test(event.type)) this.compactionEventsObserved += 1;
+        if (isTrueCompactionEvent(event, this.seenCompactionIds)) this.compactionEventsObserved += 1;
       }
 
       const data = asRecord(event.data);

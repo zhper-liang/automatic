@@ -19,6 +19,8 @@ import test from 'node:test';
 import {
   AutopilotStore,
   createAutopilot,
+  checkRequestTrust,
+  extractSessionDiagnostics,
   MemoryManager,
   projectKeyForCwd,
   inject,
@@ -26,6 +28,7 @@ import {
   MEMORY_SOFT_PRIOR_DISCLAIMER,
   type DshAgent,
   type DshContext,
+  type DshPeerScope,
   type DshScheduleService,
   type DshSessionEvent,
   type DshSessionPromptRequest,
@@ -47,11 +50,12 @@ interface FakeAgent extends DshAgent {
   events: DshSessionEvent[];
   prompts: RecordedPrompt[];
   sections: Map<string, () => string>;
+  sectionOrders: Map<string, number>;
   tools: Map<string, DshToolSpec>;
 }
 
 function createFakeDshContext(options?: {
-  connectionAdmit?: (req: unknown) => { rejection?: number } | undefined;
+  connectionAdmit?: (req: unknown) => { rejection?: number; peer?: DshPeerScope } | undefined;
   scheduleService?: DshScheduleService;
 }) {
   const agents = new Map<string, FakeAgent>();
@@ -73,6 +77,7 @@ function createFakeDshContext(options?: {
 
   const makeAgent = (id: string): FakeAgent => {
     const sections = new Map<string, () => string>();
+    const sectionOrders = new Map<string, number>();
     const tools = new Map<string, DshToolSpec>();
     const events: DshSessionEvent[] = [];
     const prompts: RecordedPrompt[] = [];
@@ -83,6 +88,7 @@ function createFakeDshContext(options?: {
       events,
       prompts,
       sections,
+      sectionOrders,
       tools,
       model: {
         current: () => agent.selectedModel,
@@ -97,8 +103,10 @@ function createFakeDshContext(options?: {
         systemPrompt: {
           section: (opts) => {
             sections.set(opts.name, () => opts.text());
+            sectionOrders.set(opts.name, opts.order);
             return () => {
               sections.delete(opts.name);
+              sectionOrders.delete(opts.name);
             };
           },
         },
@@ -2312,6 +2320,9 @@ test('Phase 4 converged 4-tool surface & autopilot-memory skill: memory_find ind
     app.router.syncMasterContext({ forceFull: true });
     app.store.updateSettings({ memorySkillEnabled: false });
     assert.match(app.router.syncMasterContext().text, /skill:autopilot-memory 已关闭/);
+    // Active worker prompt stays byte-frozen between compactions (H8), then refreshes cleanly after true compaction.
+    assert.equal(workerA.sections.get('dsh-autopilot')!(), workerPromptWithSkill);
+    workerA.events.push({ type: 'compaction/summary', seq: 99, data: { compactionId: 'cmp-skill-toggle' } });
     assert.doesNotMatch(workerA.sections.get('dsh-autopilot')!(), /autopilot-memory/);
     assert.doesNotMatch(app.router.compileMasterContext().staticPrefix, /内置技能：autopilot-memory/);
     const taskNoSkill = await app.router.createTask({
@@ -3639,6 +3650,351 @@ test('workspace profile hints, multi-schedule workspace isolation, proposal cool
     };
     const adoptedLife = await app.router.adoptNativeSchedule('sched-life-session', fakeScheduleSvc);
     assert.equal(adoptedLife.cwd, '/tmp/life-admin');
+  } finally {
+    disposeFiber();
+    server.closeAllConnections();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DSH 0.3.0-rc.4 host contracts (H1–H9): modelController, sessionController.list, SessionPersistenceSnapshot, sessionTitle/header.cwd, compaction/prune, archiveSession, peer auth, frozen Worker prompt, disjoint TokenUsage', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-autopilot-030-'));
+  let nowMs = Date.parse('2026-12-26T09:00:00.000Z');
+  const { ctx, agents, createdWorkspaces, services, emit, disposeFiber } = createFakeDshContext();
+
+  // H1: Remove legacy sessionController.modelCatalog and mount 0.3.0-rc.4 modelController service
+  delete (ctx.sessionController as { modelCatalog?: unknown }).modelCatalog;
+  services.set('modelController', {
+    catalog: async () => ({
+      default: { provider: 'deepseek-v3', model: 'deepseek-chat' },
+      routableProviders: ['deepseek-v3'],
+      groups: [
+        {
+          id: 'deepseek-v3',
+          name: 'DeepSeek v3',
+          models: [
+            { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+            { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+          ],
+        },
+      ],
+      failures: [],
+    }),
+  });
+
+  // H2: 0.3.0-rc.4 sessionController.list(request, signal) -> { items: SessionSummary[] } with projections.values.title + origin
+  const listCalls: Array<{ request: unknown; hadSignal: boolean }> = [];
+  ctx.sessionController.list = async (request, signal) => {
+    listCalls.push({ request, hadSignal: signal instanceof AbortSignal });
+    return {
+      items: [
+        {
+          sessionId: 'native-030-summary',
+          cwd: '/tmp/proj-a',
+          running: true,
+          projections: { values: { title: 'Projected Summary Title' } },
+        },
+        {
+          sessionId: 'subagent-030-hidden',
+          cwd: '/tmp/proj-a',
+          origin: 'subagent',
+          projections: { values: { title: 'Delegated Subagent' } },
+        },
+        {
+          sessionId: 'side-030-hidden',
+          cwd: '/tmp/proj-a',
+          origin: 'side',
+          projections: { values: { title: 'Side Chat' } },
+        },
+      ],
+    };
+  };
+
+  // H3: 0.3.0-rc.4 sessionPersistence.list() -> SessionPersistenceSnapshot[] ({ header: { id, cwd, origin } })
+  services.set('sessionPersistence', {
+    stat: async () => undefined,
+    list: async () => [
+      { header: { id: 'persisted-030-snap', cwd: '/tmp/proj-b', origin: 'user' }, revision: 3 },
+      { header: { id: 'persisted-030-subagent', cwd: '/tmp/proj-b', origin: 'subagent' }, revision: 1 },
+      { header: { id: 'autopilot-consolidate-abc', cwd: dir, origin: 'user' }, revision: 1 },
+    ],
+  });
+
+  // H4: 0.3.0-rc.4 live Agent has no top-level title/cwd/workspaceId; uses session.header + sessionTitle service
+  const sessionTitleMap = new WeakMap<object, { title: string }>();
+  services.set('sessionTitle', {
+    get: (session: unknown) => (session && typeof session === 'object' ? sessionTitleMap.get(session) : undefined),
+  });
+
+  const make030Agent = (id: string, cwd: string, title: string, origin?: string): DshAgent => {
+    const events: DshSessionEvent[] = [
+      {
+        type: 'user/message',
+        seq: 1,
+        data: { role: 'user', content: [{ type: 'text', text: '检查 0.3.0 兼容' }], source: { kind: 'user' } },
+      },
+      {
+        type: 'user/message',
+        seq: 2,
+        data: { role: 'user', content: [{ type: 'text', text: 'runtime context ignored' }], source: { kind: 'runtime-context' } },
+      },
+      {
+        type: 'assistant/message',
+        seq: 3,
+        data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '已检查完毕。' }] } },
+      },
+    ];
+    const session = {
+      header: { id, cwd, ...(origin ? { origin } : {}) },
+      snapshotEvents: () => events,
+    };
+    sessionTitleMap.set(session, { title });
+    return {
+      id,
+      status: 'idle',
+      session,
+      ctx: {
+        systemPrompt: { section: () => () => {} },
+        tools: { register: () => () => {}, restrict: () => () => {} },
+      },
+    };
+  };
+
+  const live030Primary = make030Agent('live-030-primary', '/tmp/proj-c', 'Live 0.3.0 Primary');
+  const live030Subagent = make030Agent('live-030-subagent', '/tmp/proj-c', 'Hidden Live Subagent', 'subagent');
+  const live030Side = make030Agent('live-030-side', '/tmp/proj-c', 'Hidden Live Side', 'side');
+  agents.set(live030Primary.id, live030Primary as unknown as FakeAgent);
+  agents.set(live030Subagent.id, live030Subagent as unknown as FakeAgent);
+  agents.set(live030Side.id, live030Side as unknown as FakeAgent);
+
+  // H6: 0.3.0-rc.4 workspaceRegistry.archiveSession & sessionController.create({ sessionId, cwd }) without delete/archive/dispose
+  const archivedCalls: Array<{ sessionId: string; options?: { stopActivity?: boolean } }> = [];
+  const createPayloads: Array<{ sessionId: string; workspaceId?: string; cwd?: string }> = [];
+  delete (ctx.sessionController as { delete?: unknown }).delete;
+  delete (ctx.sessionController as { archive?: unknown }).archive;
+  delete (ctx.sessionController as { dispose?: unknown }).dispose;
+  ctx.workspaceRegistry.archiveSession = async (sessionId, options) => {
+    archivedCalls.push({ sessionId, options });
+    const found = agents.get(sessionId);
+    if (found) {
+      agents.delete(sessionId);
+      emit('agent/disposed', { agent: found });
+    }
+  };
+  const origCreate = ctx.sessionController.create;
+  ctx.sessionController.create = async (opts) => {
+    createPayloads.push({ sessionId: opts.sessionId, workspaceId: opts.workspaceId, cwd: opts.cwd });
+    return origCreate(opts);
+  };
+
+  // H7: Connection mock to verify peer-based admission skips redundant admit() and rejects non-owners
+  let admitCallCount = 0;
+  let admitResponse: { rejection?: number; peer?: DshPeerScope } = { peer: { id: 'p-owner', principal: { kind: 'owner' } } };
+  services.set('connection', {
+    admit: () => {
+      admitCallCount += 1;
+      return admitResponse;
+    },
+  });
+
+  const app = createAutopilot(ctx, {
+    stateDir: dir,
+    defaultCwd: '/tmp/proj-a',
+    heartbeatMinutes: 60,
+    now: () => new Date(nowMs),
+  });
+
+  let injectedPeer: DshPeerScope | undefined;
+  const server = createServer((req, res) => {
+    void app.bridge.handleHttp(req, res, injectedPeer);
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}/api/autopilot`;
+
+    // H1: /catalog and resolveModelSpec read ctx.modelController.catalog()
+    const resolvedModel = await app.router.resolveModelSpec('deepseek-reasoner');
+    assert.deepEqual(resolvedModel, { provider: 'deepseek-v3', model: 'deepseek-reasoner' });
+
+    injectedPeer = { id: 'peer-owner-1', principal: { kind: 'owner' } };
+    admitCallCount = 0;
+    const catalogRes = await fetch(`${base}/catalog`);
+    assert.equal(catalogRes.status, 200);
+    assert.equal(admitCallCount, 0, 'when webServer supplies admitted peer, bridge must skip redundant connection.admit()');
+    const catalogBody = (await catalogRes.json()) as { models?: { default?: { provider?: string } } };
+    assert.equal(catalogBody.models?.default?.provider, 'deepseek-v3');
+
+    // H7: Non-owner peer (e.g. LiveShare viewer) rejected with 403 both via webServer peer and connection.admit()
+    injectedPeer = { id: 'peer-viewer-1', principal: { kind: 'viewer' } };
+    const viewerRes = await fetch(`${base}/snapshot`);
+    assert.equal(viewerRes.status, 403);
+    assert.equal(admitCallCount, 0);
+
+    injectedPeer = undefined;
+    admitResponse = { peer: { id: 'peer-viewer-2', principal: { kind: 'viewer' } } };
+    const admitViewerRes = await fetch(`${base}/snapshot`);
+    assert.equal(admitViewerRes.status, 403);
+    assert.equal(admitCallCount, 1);
+
+    // Direct unit check on checkRequestTrust
+    const fakeReq = { headers: { host: '127.0.0.1:3000' } } as unknown as Parameters<typeof checkRequestTrust>[0];
+    assert.equal(checkRequestTrust(fakeReq, undefined, { principal: { kind: 'owner' } }), undefined);
+    assert.equal(checkRequestTrust(fakeReq, undefined, { principal: { kind: 'viewer' } }), 403);
+
+    // H2 + H3 + H4: Unmanaged session discovery, metadata extraction, and subagent/side filtering
+    const liveUnmanaged = app.router.listUnmanagedSessions();
+    assert.deepEqual(
+      liveUnmanaged.map((s) => ({ id: s.sessionId, title: s.title, cwd: s.cwd })),
+      [{ id: 'live-030-primary', title: 'Live 0.3.0 Primary', cwd: '/tmp/proj-c' }],
+    );
+
+    const allUnmanaged = await app.router.listAllUnmanagedSessions();
+    assert.equal(listCalls.length, 1);
+    assert.equal(listCalls[0]?.hadSignal, true, 'sessionController.list must receive an AbortSignal');
+    assert.deepEqual(
+      allUnmanaged.map((s) => ({ id: s.sessionId, title: s.title, cwd: s.cwd, status: s.status })),
+      [
+        { id: 'live-030-primary', title: 'Live 0.3.0 Primary', cwd: '/tmp/proj-c', status: 'idle' },
+        { id: 'native-030-summary', title: 'Projected Summary Title', cwd: '/tmp/proj-a', status: 'running' },
+        { id: 'persisted-030-snap', title: undefined, cwd: '/tmp/proj-b', status: 'idle' },
+      ],
+    );
+
+    const tail = await app.router.readSessionTail('live-030-primary', 5);
+    assert.equal(tail.managed, false);
+    assert.equal(tail.title, 'Live 0.3.0 Primary');
+    assert.equal(tail.cwd, '/tmp/proj-c');
+    assert.equal(tail.turns.length, 2, 'runtime-context user/message must remain excluded');
+
+    // H4: adoptNativeSchedule inherits cwd from session.header.cwd
+    const scheduleSvc030: DshScheduleService = {
+      catalog: async () => [
+        {
+          id: 'sched-030-header-cwd',
+          title: '0.3.0 Header CWD Schedule',
+          prompt: '巡检',
+          kind: 'daily',
+          time: '08:00:00',
+          timeZone: 'Asia/Shanghai',
+          scheduledAt: '2026-12-27T00:00:00.000Z',
+          status: 'active',
+          target: { kind: 'session', sessionId: 'live-030-primary' },
+        },
+      ],
+      remoteCreate: async () => { throw new Error('unused'); },
+      remoteEdit: async () => ({}),
+    };
+    const adopted030 = await app.router.adoptNativeSchedule('sched-030-header-cwd', scheduleSvc030);
+    assert.equal(adopted030.cwd, '/tmp/proj-c');
+
+    // H5 + H8: compaction/prune & compaction/start & errored compaction/end must NOT unfreeze Master or Worker prompts
+    const master = (await app.router.ensureMaster()) as FakeAgent;
+    assert.equal(master.sectionOrders.get('dsh-autopilot'), 910);
+    const frozenMaster1 = master.sections.get('dsh-autopilot')!();
+
+    app.memory.writeMarkdownFile('long_term/global/user_profile.md', '# Profile\n\n- 0.3.0 compaction prune test\n');
+    master.events.push(
+      { type: 'compaction/prune', seq: 10, data: { shadowedSeqs: [1], shadowedTokenCount: 500 } },
+      { type: 'compaction/start', seq: 11, data: { compactionId: 'cmp-fail', turn: 1 } },
+      { type: 'compaction/end', seq: 12, data: { compactionId: 'cmp-fail', turn: 1, error: 'timeout' } },
+    );
+    assert.equal(master.sections.get('dsh-autopilot')!(), frozenMaster1, 'compaction/prune & failed compaction must keep Master prompt byte-frozen');
+    const syncAfterPrune = app.router.syncMasterContext();
+    assert.notEqual(syncAfterPrune.reason, 'compaction-reset');
+
+    // Full 0.3.0-rc.4 compaction triplet (start + summary + end sharing compactionId) counts as 1 reset and refreshes Master prompt
+    master.events.push(
+      { type: 'compaction/start', seq: 13, data: { compactionId: 'cmp-ok-1', turn: 2 } },
+      { type: 'compaction/summary', seq: 14, data: { compactionId: 'cmp-ok-1', summary: [{ type: 'text', text: 'summary' }] } },
+      { type: 'compaction/end', seq: 15, data: { compactionId: 'cmp-ok-1', turn: 2 } },
+    );
+    const frozenMaster2 = master.sections.get('dsh-autopilot')!();
+    assert.notEqual(frozenMaster2, frozenMaster1);
+    assert.match(frozenMaster2, /0\.3\.0 compaction prune test/);
+
+    // H8: Worker prompt stays byte-frozen across mutable task edits + compaction/prune, refreshes on true compaction
+    const workerTask = await app.router.createTask({
+      title: 'Worker Freeze Test',
+      prompt: '初始任务描述',
+      cwd: '/tmp/proj-a',
+    });
+    const worker = agents.get(workerTask.sessionId)!;
+    assert.equal(worker.sectionOrders.get('dsh-autopilot'), 910);
+    const frozenWorker1 = worker.sections.get('dsh-autopilot')!();
+    app.store.updateTask(
+      workerTask.id,
+      { title: 'Renamed Mid-Turn', description: 'Updated Mid-Turn Description', summary: 'Progress update' },
+      new Date(nowMs + 1000).toISOString(),
+    );
+    worker.events.push({ type: 'compaction/prune', seq: 20, data: { shadowedSeqs: [1], shadowedTokenCount: 200 } });
+    assert.equal(worker.sections.get('dsh-autopilot')!(), frozenWorker1, 'Worker prompt must remain byte-frozen across mid-turn updates and compaction/prune');
+
+    worker.events.push({ type: 'compaction/summary', seq: 21, data: { compactionId: 'cmp-worker-ok' } });
+    const frozenWorker2 = worker.sections.get('dsh-autopilot')!();
+    assert.notEqual(frozenWorker2, frozenWorker1);
+    assert.match(frozenWorker2, /Renamed Mid-Turn/);
+    assert.match(frozenWorker2, /Updated Mid-Turn Description/);
+
+    // H6: Ephemeral triage session uses { sessionId, cwd } (no workspace attachment) and cleans up via workspaceRegistry.archiveSession
+    const wsCountBeforeTriage = createdWorkspaces.length;
+    app.inbox.enqueue({
+      dedupeKey: 'triage-030-archive',
+      kind: 'external',
+      title: 'Quiet ping',
+      body: 'Routine status check',
+    });
+    await app.router.drainInbox();
+    const triageCreate = createPayloads.find((p) => p.sessionId.startsWith('autopilot-triage-'));
+    assert.ok(triageCreate, 'triage session should have been created');
+    assert.equal(triageCreate.workspaceId, undefined, 'ephemeral triage session should omit workspaceId on 0.3.x');
+    assert.equal(triageCreate.cwd, dir);
+    assert.equal(createdWorkspaces.length, wsCountBeforeTriage, 'ephemeral triage session must not create a workspace entry');
+
+    const triageAgent = agents.get(triageCreate.sessionId)!;
+    await triageAgent.tools.get('autopilot_triage_verdict')!.execute({ verdict: 'NO_ACTION', summary: 'ignore' }, {});
+    triageAgent.status = 'idle';
+    emit('agent/status', { agent: triageAgent, status: 'idle' });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(
+      archivedCalls.some((c) => c.sessionId === triageCreate.sessionId && c.options?.stopActivity === true),
+      'cleanupTriageSession must archive ephemeral session via workspaceRegistry.archiveSession({ stopActivity: true })',
+    );
+
+    // H9: Disjoint DSH 0.3.0-rc.4 TokenUsage (inputTokens >= cacheReadTokens + cacheWriteTokens) is NOT double-subtracted
+    const diag = extractSessionDiagnostics(
+      [
+        { type: 'compaction/prune', seq: 1, data: { shadowedSeqs: [0], shadowedTokenCount: 100 } },
+        { type: 'compaction/start', seq: 2, data: { compactionId: 'c-diag', turn: 1 } },
+        { type: 'compaction/summary', seq: 3, data: { compactionId: 'c-diag', summary: [{ type: 'text', text: 'ok' }] } },
+        { type: 'compaction/end', seq: 4, data: { compactionId: 'c-diag', turn: 1 } },
+        {
+          type: 'assistant/message',
+          seq: 5,
+          time: nowMs,
+          data: {
+            turn: 1,
+            step: 1,
+            usage: {
+              inputTokens: 3000,
+              outputTokens: 120,
+              totalTokens: 4620,
+              cacheReadTokens: 1000,
+              cacheWriteTokens: 500,
+            },
+            message: { id: 'm-030-disjoint', role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
+          },
+        },
+      ],
+      new Date(nowMs).toISOString(),
+    );
+    assert.equal(diag.compactionEventsObserved, 1, 'triplet counts as 1 compaction and prune counts as 0');
+    assert.equal(diag.totalCacheHitTokens, 1000);
+    assert.equal(diag.totalCacheMissTokens, 3500, 'disjoint inputTokens (3000) + cacheWriteTokens (500) = 3500');
+    assert.equal(diag.totalInputTokens, 4500, 'total input = cacheRead (1000) + uncached (3000) + cacheWrite (500)');
+    assert.equal(diag.totalOutputTokens, 120);
   } finally {
     disposeFiber();
     server.closeAllConnections();

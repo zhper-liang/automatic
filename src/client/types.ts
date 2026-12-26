@@ -384,6 +384,15 @@ export interface DshGlobalSlotProps {
   useSessionStatus?: DshUseSessionStatusHook;
 }
 
+export interface DshSettingsSectionProps {
+  close?: () => void;
+}
+
+export interface DshTransportGlobal {
+  ownsHost?: boolean;
+  streamBaseUrl?: string;
+}
+
 export interface DshClientContext {
   slots: {
     inject(slotName: string, factory: () => () => void): () => void;

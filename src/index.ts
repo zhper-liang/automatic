@@ -154,7 +154,7 @@ export function createAutopilot(ctx: DshContext, config: AutopilotConfig): Autop
         webCtx.webServer!.register({
           kind: 'prefix',
           path: '/api/autopilot',
-          handler: (req, res) => bridge.handleHttp(req, res),
+          handler: (req, res, peer) => bridge.handleHttp(req, res, peer),
         });
       if (typeof webCtx.effect === 'function') {
         webCtx.effect(register, 'dsh-autopilot.webRoutes()');
@@ -167,7 +167,7 @@ export function createAutopilot(ctx: DshContext, config: AutopilotConfig): Autop
       ctx.webServer.register({
         kind: 'prefix',
         path: '/api/autopilot',
-        handler: (req, res) => bridge.handleHttp(req, res),
+        handler: (req, res, peer) => bridge.handleHttp(req, res, peer),
       }),
     );
   }

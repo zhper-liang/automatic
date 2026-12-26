@@ -18,11 +18,11 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Version-v0.6.0-0EA5E9?style=flat-square&logoColor=white" alt="Version v0.6.0" />
+  <img src="https://img.shields.io/badge/Version-v0.6.1-0EA5E9?style=flat-square&logoColor=white" alt="Version v0.6.1" />
   <img src="https://img.shields.io/badge/DeepSeek_Harness-%3E%3D%200.2.2--rc.5-6366F1?style=flat-square" alt="DSH 0.2.2-rc.5+" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D%2022.19-10B981?style=flat-square&logo=node.js&logoColor=white" alt="Node 22.19+" />
   <img src="https://img.shields.io/badge/Runtime_Deps-0-0F172A?style=flat-square" alt="Zero Runtime Dependencies" />
-  <img src="https://img.shields.io/badge/Tests-38%2F38_Passing-22C55E?style=flat-square" alt="38 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-40%2F40_Passing-22C55E?style=flat-square" alt="40 Tests Passing" />
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" />
 </p>
 

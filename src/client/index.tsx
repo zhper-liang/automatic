@@ -4,10 +4,16 @@ import { AutopilotSettingsSection } from './components/AutopilotSettingsSection.
 import { CompassIcon } from './components/Icons.tsx';
 import { GlobalOverlay } from './components/GlobalOverlay.tsx';
 import { AutopilotHeaderAction, RightDockKanban, RightDockTabTitle } from './components/RightDockKanban.tsx';
-import { AutopilotPanelIcon, MasterPanelIcon, SessionRowDot } from './components/SidebarItems.tsx';
+import {
+  AutopilotPanelIcon,
+  AutopilotPanelTrailing,
+  MasterPanelIcon,
+  SessionRowDot,
+  SessionRowHider,
+} from './components/SidebarItems.tsx';
 import { clientStore, useAutopilotStore } from './store.ts';
 import { ensureAutopilotStyles } from './styles.ts';
-import type { DshClientContext, DshGlobalSlotProps } from './types.ts';
+import type { DshClientContext, DshGlobalSlotProps, DshSettingsSectionProps } from './types.ts';
 
 const NS = 'autopilot';
 const PANEL_ID = 'autopilot';
@@ -90,13 +96,17 @@ export function apply(ctx: DshClientContext): void {
     layout?.selectPanel(PANEL_ID);
   };
 
-  const openMemoryFile = (relPath: string) => {
+  const openMemoryFile = (relPath: string, closeSettings?: () => void) => {
     clientStore.openMemoryFile(relPath);
     openWorkbench();
     // Dismiss DSH Settings modal if open so the user lands straight on the Memory Hub file.
-    if (typeof window !== 'undefined' && typeof KeyboardEvent === 'function') {
+    if (typeof closeSettings === 'function') {
+      closeSettings();
+      return;
+    }
+    if (typeof document !== 'undefined' && typeof KeyboardEvent === 'function') {
       try {
-        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       } catch {
         // Ignore in headless test environments.
       }
@@ -107,7 +117,9 @@ export function apply(ctx: DshClientContext): void {
     ctx.slots.register(
       { name: 'settings.section', id: PANEL_ID, order: 50, locale: NS,
         label: () => ctx.locale?.bind(NS)('settingsNav') ?? '自动挡' },
-      () => <AutopilotSettingsSection openMemoryFile={openMemoryFile} />,
+      (props?: DshSettingsSectionProps) => (
+        <AutopilotSettingsSection openMemoryFile={(relPath) => openMemoryFile(relPath, props?.close)} />
+      ),
     ),
   );
   ctx.slots.inject('settings.section.icon', () =>
@@ -133,7 +145,7 @@ export function apply(ctx: DshClientContext): void {
     ),
   );
 
-  // Sidebar item 2 (order: -100): 看板 (Workbench with Needs-You badge)
+  // Sidebar item 2 (order: -100): 看板 (Workbench; Needs-You badge mounted via sidebar.panellist.trailing)
   ctx.slots.inject('sidebar.panellist', () =>
     ctx.slots.register(
       {
@@ -143,7 +155,18 @@ export function apply(ctx: DshClientContext): void {
         locale: NS,
         label: () => ctx.locale?.bind(NS)('panel') ?? '看板（自动化任务）',
       },
-      (props: { size?: number } & DshGlobalSlotProps) => <AutopilotPanelIcon {...props} />,
+      (props: { size?: number }) => <AutopilotPanelIcon {...props} />,
+    ),
+  );
+
+  ctx.slots.inject('sidebar.panellist.trailing', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.panellist.trailing',
+        id: PANEL_ID,
+        locale: NS,
+      },
+      (props: { wide?: boolean; active?: boolean } & DshGlobalSlotProps) => <AutopilotPanelTrailing {...props} />,
     ),
   );
 
@@ -165,6 +188,14 @@ export function apply(ctx: DshClientContext): void {
     ctx.slots.register(
       { name: 'sidebar.session.row.leading', id: 'autopilot-row-dot', order: 5, locale: NS },
       (props: { sessionId: string }) => <SessionRowDot sessionId={props.sessionId} />,
+    ),
+  );
+
+  // Mounted unconditionally in DSH 0.3.x (even when running/pending/archived) so hidden rows never reappear.
+  ctx.slots.inject('sidebar.session.row.trailing', () =>
+    ctx.slots.register(
+      { name: 'sidebar.session.row.trailing', id: 'autopilot-row-hider', order: 99, locale: NS },
+      (props: { sessionId: string }) => <SessionRowHider sessionId={props.sessionId} />,
     ),
   );
 

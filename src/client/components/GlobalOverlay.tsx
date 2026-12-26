@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { clientStore, useAutopilotStore } from '../store.ts';
 import { CreateTaskModal } from './CreateTaskModal.tsx';
 import { CompassIcon, SendIcon, XIcon } from './Icons.tsx';
@@ -61,7 +62,11 @@ export function GlobalOverlay() {
     }
   };
 
-  return (
+  if (!quickOpen && !createOpen && !undoToast) {
+    return null;
+  }
+
+  const overlay = (
     <>
       {quickOpen && (
         <div
@@ -135,4 +140,9 @@ export function GlobalOverlay() {
       )}
     </>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(overlay, document.body);
+  }
+  return overlay;
 }

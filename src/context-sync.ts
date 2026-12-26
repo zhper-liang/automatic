@@ -37,12 +37,56 @@ function truncateWithNote(text: string, maxChars: number, relPath: string): stri
   return `${trimmed.slice(0, Math.max(200, maxChars - 80)).trimEnd()}\n…（已按预算截断，全文请直接读取 ${relPath}）`;
 }
 
-function countCompactionEvents(events: readonly DshSessionEvent[]): number {
+/**
+ * Identifies true context compaction reset events while excluding routine
+ * tool-result pruning (`compaction/prune`), lock markers (`compaction/start`),
+ * and failed compactions (`compaction/end` with `data.error`).
+ * Deduplicates paired `compaction/summary` + `compaction/end` sharing a `compactionId`.
+ */
+export function isTrueCompactionEvent(
+  ev: DshSessionEvent,
+  seenCompactionIds?: Set<string>,
+): boolean {
+  if (typeof ev.type !== 'string') return false;
+  const type = ev.type.trim().toLowerCase();
+  if (!type || !type.includes('compact')) return false;
+  if (type === 'compaction/prune' || type === 'compaction/start') return false;
+
+  const data = ev.data && typeof ev.data === 'object' ? (ev.data as Record<string, unknown>) : undefined;
+  const compactionId = typeof data?.compactionId === 'string' && data.compactionId ? data.compactionId : undefined;
+
+  if (type === 'compaction/summary') {
+    if (compactionId && seenCompactionIds) {
+      if (seenCompactionIds.has(compactionId)) return false;
+      seenCompactionIds.add(compactionId);
+    }
+    return true;
+  }
+
+  if (type === 'compaction/end') {
+    if (data?.error !== undefined && data.error !== null && data.error !== '') return false;
+    if (compactionId && seenCompactionIds) {
+      if (seenCompactionIds.has(compactionId)) return false;
+      seenCompactionIds.add(compactionId);
+    }
+    return true;
+  }
+
+  // Legacy compaction event names (e.g. `session/compacted`, `session/compaction`).
+  return true;
+}
+
+export function countTrueCompactionEvents(events: readonly DshSessionEvent[]): number {
   let count = 0;
+  const seenCompactionIds = new Set<string>();
   for (const ev of events) {
-    if (typeof ev.type === 'string' && /compact/i.test(ev.type)) count += 1;
+    if (isTrueCompactionEvent(ev, seenCompactionIds)) count += 1;
   }
   return count;
+}
+
+function countCompactionEvents(events: readonly DshSessionEvent[]): number {
+  return countTrueCompactionEvents(events);
 }
 
 function countRealUserTurns(events: readonly DshSessionEvent[]): number {

@@ -10,6 +10,10 @@ import { createRequire } from 'node:module';
 import { act, createElement, type ComponentType } from 'react';
 import { create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import {
+  resolveAutopilotEndpoint,
+  resolveAutopilotUrl,
+} from '../src/client/api.ts';
+import {
   buildRecurringTimingPayload,
   collectNativePendingSessions,
   computeSnoozeIso,
@@ -21,6 +25,7 @@ import {
   HIDDEN_MASTER_ROW_ATTR,
   HIDDEN_MASTER_WS_ATTR,
   hideMasterSidebarRow,
+  isHiddenAutopilotSession,
   type SidebarElementLike,
 } from '../src/client/components/helpers.ts';
 import type { TaskView } from '../src/client/types.ts';
@@ -88,14 +93,18 @@ test('lib/client.js wraps window.__ModuleLoader__.load cleanly and registers DSH
     );
 
     const requestedExternals: string[] = [];
+    const stubReactDom = {
+      createPortal: (node: unknown, container: unknown) => ({ $$portal: true, node, container }),
+    };
     const exports = registeredModule.factory((specifier) => {
       requestedExternals.push(specifier);
       if (specifier === 'react') return stubReact;
+      if (specifier === 'react-dom') return stubReactDom;
       if (specifier === 'react/jsx-runtime') return stubJsx;
       throw new Error(`Unexpected external require: ${specifier}`);
     });
 
-    assert.deepEqual([...new Set(requestedExternals)].sort(), ['react', 'react/jsx-runtime']);
+    assert.deepEqual([...new Set(requestedExternals)].sort(), ['react', 'react-dom', 'react/jsx-runtime']);
     assert.equal(exports.name, 'dsh-autopilot');
     assert.deepEqual([...(exports.inject as string[])], ['slots', 'locale']);
     assert.equal(typeof exports.apply, 'function');
@@ -209,7 +218,9 @@ test('lib/client.js wraps window.__ModuleLoader__.load cleanly and registers DSH
     assert.deepEqual(selectedPanels, [null]);
     assert.deepEqual(openedSessions, ['autopilot-master']);
 
+    assert.equal(slots.get('sidebar.panellist.trailing')?.[0]?.options.id, 'autopilot');
     assert.equal(slots.get('sidebar.session.row.leading')?.[0]?.options.id, 'autopilot-row-dot');
+    assert.equal(slots.get('sidebar.session.row.trailing')?.[0]?.options.id, 'autopilot-row-hider');
     assert.equal(slots.get('shell.overlay')?.[0]?.options.id, 'autopilot-overlay');
     assert.equal(slots.get('sidebar.right.pane.tab')?.[0]?.options.key, 'dsh-autopilot-dock');
     assert.equal(slots.get('sidebar.right.pane.tab.title')?.[0]?.options.key, 'dsh-autopilot-dock');
@@ -803,8 +814,12 @@ test('settings, kanban, automation view, skill picker and memory hub controls in
       return confirmResult;
     },
     addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
-    __ModuleLoader__: { load(mod: { factory: (load: NodeJS.Require) => { apply(ctx: unknown): void } }) {
-      mod.factory(require).apply(ctx);
+    __ModuleLoader__: { load(mod: { factory: (load: (spec: string) => unknown) => { apply(ctx: unknown): void } }) {
+      mod.factory((spec: string) =>
+        spec === 'react-dom'
+          ? { createPortal: (node: unknown) => node }
+          : require(spec),
+      ).apply(ctx);
     } },
   };
   vm.runInNewContext(readFileSync(join(rootDir, 'lib/client.js'), 'utf8'), {
@@ -1098,5 +1113,451 @@ test('settings, kanban, automation view, skill picker and memory hub controls in
     for (const dispose of disposers.reverse()) dispose();
     if (original === undefined) delete reactEnv.IS_REACT_ACT_ENVIRONMENT;
     else reactEnv.IS_REACT_ACT_ENVIRONMENT = original;
+  }
+});
+
+test('DSH 0.3.0-rc.4 compatibility: C1 settings close, C2 flat groupSection & consolidate prefix, C3 URL resolution, C4 manifest, C5 portal & clearance, C6 8-locale CSS, C7 panellist.trailing', async () => {
+  const require = createRequire(import.meta.url);
+
+  // C4 + H10: package.json manifest & engines
+  const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8')) as {
+    engines?: Record<string, string>;
+    dsh?: { client?: { platform?: string; immediately?: boolean; inject?: string[] } };
+  };
+  assert.equal(pkg.dsh?.client?.platform, 'web');
+  assert.equal(pkg.dsh?.client?.immediately, undefined, 'dsh.client.immediately must be omitted for DSH 0.3.x isolation compatibility');
+  assert.equal(pkg.engines?.node, '>=22.19.0');
+  assert.equal(pkg.engines?.dsh, '>=0.2.2-rc.5');
+
+  // C2 + C5 + C6: styles.ts selectors and AppFrame leading clearance
+  const stylesSrc = readFileSync(join(rootDir, 'src/client/styles.ts'), 'utf8');
+  assert.match(stylesSrc, /\[data-row-key="session:autopilot-master"\]/);
+  assert.match(stylesSrc, /\[data-row-key\^="session:autopilot-triage-"\]/);
+  assert.match(stylesSrc, /\[data-row-key\^="session:autopilot-distill-"\]/);
+  assert.match(stylesSrc, /\[data-row-key\^="session:autopilot-consolidate-"\]/);
+  assert.match(stylesSrc, /padding-inline-start:\s*max\(20px,\s*var\(--dsh-frame-leading-clearance,\s*0px\)\)/);
+  for (const label of [
+    '自动化任务',
+    'Automation tasks',
+    '自動化タスク',
+    'Tareas de automatización',
+    "Tâches d'automatisation",
+    'Automatisierungsaufgaben',
+    'Задачи автоматизации',
+    'Tarefas de automação',
+  ]) {
+    assert.ok(stylesSrc.includes(`button[aria-label="${label}"]`), `Missing schedule locale CSS selector for ${label}`);
+  }
+
+  // C2: isHiddenAutopilotSession covers master + triage + distill + consolidate
+  assert.equal(isHiddenAutopilotSession('autopilot-master', 'autopilot-master'), true);
+  assert.equal(isHiddenAutopilotSession('autopilot-triage-1', 'autopilot-master'), true);
+  assert.equal(isHiddenAutopilotSession('autopilot-distill-2', 'autopilot-master'), true);
+  assert.equal(isHiddenAutopilotSession('autopilot-consolidate-3', 'autopilot-master'), true);
+  assert.equal(isHiddenAutopilotSession('autopilot-task-1', 'autopilot-master'), false);
+
+  // C2: hideMasterSidebarRow on DSH 0.3.0-rc.4 flat .groupSection DOM
+  const makeFlatEl = (tagName: string, text: string, attrs: Record<string, string> = {}): SidebarElementLike => {
+    const map = new Map(Object.entries(attrs));
+    const el: SidebarElementLike & { _children: SidebarElementLike[] } = {
+      tagName,
+      textContent: text,
+      parentElement: null,
+      _children: [],
+      get children() {
+        return this._children;
+      },
+      getAttribute: (k) => map.get(k) ?? null,
+      setAttribute: (k, v) => {
+        map.set(k, v);
+      },
+      removeAttribute: (k) => {
+        map.delete(k);
+      },
+      closest(sel: string) {
+        let cur: SidebarElementLike | null = el;
+        while (cur) {
+          const rk = cur.getAttribute('data-row-key');
+          if (sel.includes('[data-row-key^="session:"]') && rk?.startsWith('session:')) return cur;
+          if (sel.includes('[role="treeitem"]') && cur.getAttribute('role') === 'treeitem') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+    };
+    return el;
+  };
+  const append = (parent: SidebarElementLike, child: SidebarElementLike) => {
+    (parent as SidebarElementLike & { _children: SidebarElementLike[] })._children.push(child);
+    child.parentElement = parent;
+  };
+
+  const flatGroup = makeFlatEl('DIV', 'autopilot 总管助理 (Autopilot)');
+  const wsHeader = makeFlatEl('DIV', 'autopilot', {
+    'data-row-key': 'workspace:ws-autopilot',
+    role: 'treeitem',
+    title: '/home/alice/.dsh/autopilot',
+  });
+  const masterSession = makeFlatEl('DIV', '总管助理 (Autopilot)', {
+    'data-row-key': 'session:autopilot-master',
+    role: 'treeitem',
+  });
+  const overflowChrome = makeFlatEl('DIV', 'More', {
+    'data-row-key': 'overflow:ws-autopilot',
+  });
+  const trailingAnchor = makeFlatEl('SPAN', '');
+  append(flatGroup, wsHeader);
+  append(flatGroup, masterSession);
+  append(flatGroup, overflowChrome);
+  append(masterSession, trailingAnchor);
+
+  const cleanupFlat1 = hideMasterSidebarRow(trailingAnchor, '/home/alice/.dsh/autopilot');
+  assert.equal(masterSession.getAttribute(HIDDEN_MASTER_ROW_ATTR), 'true');
+  assert.equal(flatGroup.getAttribute(HIDDEN_MASTER_WS_ATTR), 'true', 'Flat .groupSection must hide when only workspace:/overflow: siblings exist');
+  cleanupFlat1();
+  assert.equal(masterSession.getAttribute(HIDDEN_MASTER_ROW_ATTR), null);
+  assert.equal(flatGroup.getAttribute(HIDDEN_MASTER_WS_ATTR), null);
+
+  // Adding a real user session sibling keeps flat .groupSection visible
+  const userSession = makeFlatEl('DIV', '用户会话', {
+    'data-row-key': 'session:user-1',
+    role: 'treeitem',
+  });
+  append(flatGroup, userSession);
+  const cleanupFlat2 = hideMasterSidebarRow(trailingAnchor, '/home/alice/.dsh/autopilot');
+  assert.equal(masterSession.getAttribute(HIDDEN_MASTER_ROW_ATTR), 'true');
+  assert.equal(flatGroup.getAttribute(HIDDEN_MASTER_WS_ATTR), null, 'Flat .groupSection with visible user session must stay visible');
+  cleanupFlat2();
+
+  // C3: resolveAutopilotEndpoint / resolveAutopilotUrl across default, subpath <base href>, and Electron __DSH_TRANSPORT__
+  const g = globalThis as unknown as {
+    __DSH_TRANSPORT__?: { ownsHost?: boolean; streamBaseUrl?: string };
+    document?: { baseURI?: string };
+    window?: { location?: { origin?: string } };
+  };
+  const prevTransport = g.__DSH_TRANSPORT__;
+  const prevDoc = g.document;
+  const prevWin = g.window;
+  try {
+    delete g.__DSH_TRANSPORT__;
+    delete g.document;
+    delete g.window;
+    assert.deepEqual(resolveAutopilotEndpoint('/snapshot'), { url: '/api/autopilot/snapshot', crossOrigin: false });
+
+    // Subpath reverse proxy (<base href="./"> under /dsh/)
+    g.document = { baseURI: 'https://proxy.example.com/dsh/' };
+    g.window = { location: { origin: 'https://proxy.example.com' } };
+    assert.deepEqual(resolveAutopilotEndpoint('/snapshot'), {
+      url: 'https://proxy.example.com/dsh/api/autopilot/snapshot',
+      crossOrigin: false,
+    });
+    assert.equal(resolveAutopilotUrl('/events'), 'https://proxy.example.com/dsh/api/autopilot/events');
+
+    // Electron Desktop (file:// origin + __DSH_TRANSPORT__.streamBaseUrl)
+    g.document = { baseURI: 'file:///Applications/DSH.app/Contents/Resources/index.html' };
+    g.window = { location: { origin: 'null' } };
+    g.__DSH_TRANSPORT__ = { ownsHost: true, streamBaseUrl: 'http://127.0.0.1:43210' };
+    assert.deepEqual(resolveAutopilotEndpoint('/snapshot'), {
+      url: 'http://127.0.0.1:43210/api/autopilot/snapshot',
+      crossOrigin: true,
+    });
+    assert.deepEqual(resolveAutopilotEndpoint('/events'), {
+      url: 'http://127.0.0.1:43210/api/autopilot/events',
+      crossOrigin: true,
+    });
+  } finally {
+    if (prevTransport === undefined) delete g.__DSH_TRANSPORT__;
+    else g.__DSH_TRANSPORT__ = prevTransport;
+    if (prevDoc === undefined) delete g.document;
+    else g.document = prevDoc;
+    if (prevWin === undefined) delete g.window;
+    else g.window = prevWin;
+  }
+
+  // C1 + C3 (SSE/fetch credentials) + C5 (GlobalOverlay portal) + C7 (sidebar.panellist.trailing) via bundled lib/client.js
+  const plugins = new Map<string, ComponentType<Record<string, unknown>>>();
+  const disposers: Array<() => void> = [];
+  const portalCalls: Array<{ container: unknown }> = [];
+  const eventSourceCalls: Array<{ url: string; init?: unknown }> = [];
+  const fetchCalls: Array<{ url: string; credentials?: RequestCredentials }> = [];
+  const dispatchedDocEvents: string[] = [];
+  const selectedPanels: Array<string | null> = [];
+  const fakeBody = { nodeName: 'BODY' };
+
+  class FakeEventSource {
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(url: string, init?: unknown) {
+      eventSourceCalls.push({ url, init });
+    }
+    addEventListener() {}
+    close() {}
+  }
+
+  const fakeDoc = {
+    baseURI: 'file:///app/index.html',
+    body: fakeBody,
+    head: null,
+    dispatchEvent(ev: { key?: string }) {
+      dispatchedDocEvents.push(String(ev.key ?? ''));
+      return true;
+    },
+  };
+  const fakeWindow = {
+    location: { origin: 'null' },
+    __DSH_TRANSPORT__: { ownsHost: true, streamBaseUrl: 'http://127.0.0.1:49999' },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+    __ModuleLoader__: {
+      load(mod: { factory: (load: (spec: string) => unknown) => { apply(ctx: unknown): void } }) {
+        mod
+          .factory((spec: string) =>
+            spec === 'react-dom'
+              ? {
+                  createPortal: (node: unknown, container: unknown) => {
+                    portalCalls.push({ container });
+                    return node;
+                  },
+                }
+              : require(spec),
+          )
+          .apply({
+            layout: { selectPanel: (id: string | null) => selectedPanels.push(id) },
+            get(name: string) {
+              if (name === 'layout') return { selectPanel: (id: string | null) => selectedPanels.push(id) };
+              return undefined;
+            },
+            slots: {
+              inject(_name: string, fn: () => void) {
+                fn();
+              },
+              register(opts: { name: string; key?: string; id?: string }, component: ComponentType<Record<string, unknown>>) {
+                plugins.set(`${opts.name}/${opts.key || opts.id}`, component);
+                return () => {};
+              },
+            },
+            inject() {},
+            effect(fn: () => void | (() => void)) {
+              const dispose = fn();
+              if (dispose) disposers.push(dispose);
+            },
+          });
+      },
+    },
+  };
+
+  const fakeFetch = async (url: string, init?: RequestInit) => {
+    fetchCalls.push({ url, credentials: init?.credentials });
+    if (url.endsWith('/snapshot')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            masterSessionId: 'autopilot-master',
+            masterCwd: '/home/alice/.dsh/autopilot',
+            settings: { wakeMasterOnWorkerDone: false, enabledSkills: [] },
+            tasks: [
+              {
+                id: 't-needs',
+                title: '待拍板任务',
+                sessionId: 'autopilot-task-1',
+                cwd: '/demo',
+                status: 'waiting_user',
+                summary: '需要确认',
+                createdAt: '2026-12-03T00:00:00Z',
+                updatedAt: '2026-12-03T00:00:00Z',
+                running: false,
+                column: 'needs_you',
+              },
+            ],
+            nativeSchedules: [],
+            defaultCwd: '/demo',
+            workspaces: [{ path: '/demo', title: 'Demo' }],
+            memory: { candidates: [], pendingProposalsCount: 0 },
+          }),
+      };
+    }
+    if (url.endsWith('/catalog')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ models: { groups: [] }, skills: [], workspaces: [] }) };
+    }
+    if (url.endsWith('/bootstrap')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            masterReady: true,
+            workspaces: [
+              {
+                cwd: '/demo',
+                title: 'Demo',
+                wsKey: 'demo',
+                boardReady: true,
+                scratchpadReady: true,
+                rulesReady: true,
+                profileFileReady: true,
+                profileReady: true,
+                profileRelPath: 'long_term/workspaces/demo/profile.md',
+              },
+            ],
+          }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => '{}' };
+  };
+
+  class FakeKeyboardEvent {
+    key: string;
+    bubbles: boolean;
+    constructor(_type: string, init: { key: string; bubbles?: boolean }) {
+      this.key = init.key;
+      this.bubbles = Boolean(init.bubbles);
+    }
+  }
+
+  const sandbox = {
+    window: fakeWindow,
+    globalThis: fakeWindow,
+    document: fakeDoc,
+    fetch: fakeFetch,
+    EventSource: FakeEventSource,
+    KeyboardEvent: FakeKeyboardEvent,
+    Headers,
+    URL,
+    URLSearchParams,
+    console,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(readFileSync(join(rootDir, 'lib/client.js'), 'utf8'), sandbox);
+
+  // Verify C3 Electron cross-origin fetch + SSE
+  assert.equal(fetchCalls[0]?.url, 'http://127.0.0.1:49999/api/autopilot/snapshot');
+  assert.equal(fetchCalls[0]?.credentials, 'include');
+  assert.equal(eventSourceCalls[0]?.url, 'http://127.0.0.1:49999/api/autopilot/events');
+  assert.equal((eventSourceCalls[0]?.init as { withCredentials?: boolean } | undefined)?.withCredentials, true);
+
+  const reactEnv = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const originalAct = reactEnv.IS_REACT_ACT_ENVIRONMENT;
+  reactEnv.IS_REACT_ACT_ENVIRONMENT = true;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+
+    // Verify C7: sidebar.panellist icon has NO .ap-badge; sidebar.panellist.trailing renders wide & compact badge
+    const PanelIcon = plugins.get('sidebar.panellist/autopilot')!;
+    const PanelTrailing = plugins.get('sidebar.panellist.trailing/autopilot')!;
+    assert.ok(PanelIcon && PanelTrailing);
+
+    await act(async () => {
+      renderer = create(createElement(PanelIcon, { size: 16 }));
+    });
+    assert.equal(renderer!.root.findAllByProps({ 'data-autopilot-needs-you-badge': '' }).length, 0);
+
+    await act(async () => {
+      renderer!.update(createElement(PanelTrailing, { wide: true, active: false }));
+    });
+    const wideBadge = renderer!.root.findByProps({ 'data-autopilot-needs-you-badge': '' });
+    assert.equal(wideBadge.props.className, 'ap-badge');
+    assert.deepEqual(wideBadge.children, ['1']);
+
+    await act(async () => {
+      renderer!.update(createElement(PanelTrailing, { wide: false, active: false }));
+    });
+    const compactBadge = renderer!.root.findByProps({ 'data-autopilot-needs-you-badge': '' });
+    assert.equal(compactBadge.props.className, 'ap-badge ap-badge-compact');
+
+    // Verify C2 mounted slots: trailing hides master/consolidate; leading only shows dots for non-hidden tasks
+    const RowTrailing = plugins.get('sidebar.session.row.trailing/autopilot-row-hider')!;
+    const RowLeading = plugins.get('sidebar.session.row.leading/autopilot-row-dot')!;
+    assert.ok(RowTrailing && RowLeading);
+
+    for (const hiddenId of ['autopilot-master', 'autopilot-triage-1', 'autopilot-distill-2', 'autopilot-consolidate-3']) {
+      await act(async () => {
+        renderer!.update(createElement(RowTrailing, { sessionId: hiddenId }));
+      });
+      assert.equal(
+        renderer!.root.findAllByProps({ 'data-autopilot-master-row-anchor': '' }).length,
+        1,
+        `RowTrailing must render hider anchor for ${hiddenId}`,
+      );
+      await act(async () => {
+        renderer!.update(createElement(RowLeading, { sessionId: hiddenId }));
+      });
+      assert.equal(renderer!.toJSON(), null, `RowLeading must render null for hidden ${hiddenId}`);
+    }
+    await act(async () => {
+      renderer!.update(createElement(RowTrailing, { sessionId: 'autopilot-task-1' }));
+    });
+    assert.equal(renderer!.toJSON(), null, 'RowTrailing must not hide normal task sessions');
+    await act(async () => {
+      renderer!.update(createElement(RowLeading, { sessionId: 'autopilot-task-1' }));
+    });
+    assert.equal(renderer!.root.findAllByProps({ className: 'ap-dot ap-dot-needs' }).length, 1);
+
+    // Verify C1: settings.section uses props.close() when provided, and falls back to document Escape otherwise
+    const textOf = (node: ReactTestInstance | string): string =>
+      typeof node === 'string' ? node : node.children.map(textOf).join('');
+    const SettingsSection = plugins.get('settings.section/autopilot')!;
+    let closeCalls = 0;
+    await act(async () => {
+      renderer!.update(createElement(SettingsSection, { close: () => { closeCalls += 1; } }));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    const editBtn = renderer!.root.findAllByType('button').find((b) => textOf(b).trim() === '查看');
+    assert.ok(editBtn, 'Expected workspace profile "查看" button in Settings');
+    await act(async () => {
+      editBtn.props.onClick();
+    });
+    assert.equal(closeCalls, 1, 'settings.section must invoke props.close() directly in DSH 0.3.x');
+    assert.ok(selectedPanels.includes('autopilot'));
+    assert.equal(dispatchedDocEvents.length, 0);
+
+    // Without props.close, fallback dispatches Escape on document (not window)
+    await act(async () => {
+      renderer!.update(createElement(SettingsSection, {}));
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    const editBtnFallback = renderer!.root.findAllByType('button').find((b) => textOf(b).trim() === '查看');
+    assert.ok(editBtnFallback);
+    await act(async () => {
+      editBtnFallback.props.onClick();
+    });
+    assert.deepEqual(dispatchedDocEvents, ['Escape']);
+
+    // Verify C5: GlobalOverlay portals into document.body when open
+    const Overlay = plugins.get('shell.overlay/autopilot-overlay')!;
+    // Trigger quick capture via Alt+K on window listener? Instead verify createPortal via mounting GlobalOverlay + workbench or store?
+    // Mount Overlay idle first -> returns null, 0 portal calls
+    await act(async () => {
+      renderer!.update(createElement(Overlay));
+    });
+    assert.equal(portalCalls.length, 0);
+
+    // Open Quick Capture via workbench button or keyboard listener captured on fakeWindow
+    const keyListeners: Array<(e: unknown) => void> = [];
+    fakeWindow.addEventListener = ((type: string, fn: (e: unknown) => void) => {
+      if (type === 'keydown') keyListeners.push(fn);
+    }) as typeof fakeWindow.addEventListener;
+    await act(async () => {
+      renderer!.unmount();
+      renderer = create(createElement(Overlay));
+    });
+    assert.ok(keyListeners.length >= 1);
+    await act(async () => {
+      keyListeners[0]!({ altKey: true, ctrlKey: false, metaKey: false, key: 'k', preventDefault() {} });
+    });
+    assert.ok(portalCalls.length >= 1, 'GlobalOverlay must portal open modals into document.body');
+    assert.equal(portalCalls[0]!.container, fakeBody);
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    for (const dispose of disposers.reverse()) dispose();
+    if (originalAct === undefined) delete reactEnv.IS_REACT_ACT_ENVIRONMENT;
+    else reactEnv.IS_REACT_ACT_ENVIRONMENT = originalAct;
   }
 });

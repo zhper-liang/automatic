@@ -2,6 +2,7 @@ import type {
   AutopilotSettings,
   CatalogData,
   BootstrapStatus,
+  DshTransportGlobal,
   MemoryContextPreview,
   MemoryTidyReport,
   HeartbeatResult,
@@ -24,7 +25,58 @@ import type {
   WorkspaceProfileStatus,
 } from './types.ts';
 
-const API_BASE = '/api/autopilot';
+const API_RELATIVE_BASE = 'api/autopilot';
+const API_FALLBACK_BASE = '/api/autopilot';
+
+export interface ResolvedAutopilotEndpoint {
+  url: string;
+  crossOrigin: boolean;
+}
+
+function readTransportStreamBaseUrl(): string | undefined {
+  const g = globalThis as typeof globalThis & { __DSH_TRANSPORT__?: DshTransportGlobal };
+  const raw = g.__DSH_TRANSPORT__?.streamBaseUrl;
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+}
+
+function isCrossOriginUrl(targetUrl: URL): boolean {
+  if (typeof window === 'undefined' || !window.location?.origin) return false;
+  const currentOrigin = window.location.origin;
+  if (!currentOrigin || currentOrigin === 'null') return true;
+  return targetUrl.origin !== currentOrigin;
+}
+
+export function resolveAutopilotEndpoint(path: string): ResolvedAutopilotEndpoint {
+  const suffix = path.startsWith('/') ? path : `/${path}`;
+  const relativePath = `${API_RELATIVE_BASE}${suffix}`;
+
+  const streamBase = readTransportStreamBaseUrl();
+  if (streamBase) {
+    try {
+      const base = streamBase.endsWith('/') ? streamBase : `${streamBase}/`;
+      const resolved = new URL(relativePath, base);
+      return { url: resolved.toString(), crossOrigin: isCrossOriginUrl(resolved) };
+    } catch {
+      // Fall through to document.baseURI / fallback path.
+    }
+  }
+
+  const docBase = typeof document !== 'undefined' && typeof document.baseURI === 'string' ? document.baseURI : '';
+  if (docBase && /^https?:\/\//i.test(docBase)) {
+    try {
+      const resolved = new URL(relativePath, docBase);
+      return { url: resolved.toString(), crossOrigin: isCrossOriginUrl(resolved) };
+    } catch {
+      // Fall through to fallback path.
+    }
+  }
+
+  return { url: `${API_FALLBACK_BASE}${suffix}`, crossOrigin: false };
+}
+
+export function resolveAutopilotUrl(path: string): string {
+  return resolveAutopilotEndpoint(path).url;
+}
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -33,8 +85,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    credentials: 'same-origin',
+  const { url, crossOrigin } = resolveAutopilotEndpoint(path);
+  const res = await fetch(url, {
+    credentials: crossOrigin ? 'include' : 'same-origin',
     ...init,
     headers,
   });

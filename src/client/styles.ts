@@ -3,10 +3,20 @@ const STYLE_ELEMENT_ID = 'dsh-autopilot-styles';
 const CSS_TEXT = `
 [data-autopilot-hidden-master-row="true"],
 [data-autopilot-hidden-master-ws="true"],
+[data-row-key="session:autopilot-master"],
+[data-row-key^="session:autopilot-triage-"],
+[data-row-key^="session:autopilot-distill-"],
+[data-row-key^="session:autopilot-consolidate-"],
 nav div:has(> button[aria-label="自动化任务"]),
-nav div:has(> button[aria-label="Automations"]),
 nav div:has(> button[aria-label="Automation tasks"]),
-nav div:has(> button[aria-label="Scheduled tasks"]) {
+nav div:has(> button[aria-label="Automations"]),
+nav div:has(> button[aria-label="Scheduled tasks"]),
+nav div:has(> button[aria-label="自動化タスク"]),
+nav div:has(> button[aria-label="Tareas de automatización"]),
+nav div:has(> button[aria-label="Tâches d'automatisation"]),
+nav div:has(> button[aria-label="Automatisierungsaufgaben"]),
+nav div:has(> button[aria-label="Задачи автоматизации"]),
+nav div:has(> button[aria-label="Tarefas de automação"]) {
   display: none !important;
 }
 
@@ -38,8 +48,9 @@ nav div:has(> button[aria-label="Scheduled tasks"]) {
   display: flex;
   align-items: center;
   gap: 14px;
-  height: 52px;
+  min-height: 52px;
   padding: 0 20px;
+  padding-inline-start: max(20px, var(--dsh-frame-leading-clearance, 0px));
   border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.16));
   background: var(--dsw-alias-bg-base, transparent);
   flex-shrink: 0;
@@ -1790,21 +1801,29 @@ nav div:has(> button[aria-label="Scheduled tasks"]) {
 }
 
 .ap-badge {
-  position: absolute;
-  top: -5px;
-  right: -7px;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
   border-radius: 999px;
   background: var(--dsw-alias-state-error-primary, #cf222e);
   color: #fff;
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  line-height: 15px;
+  line-height: 1;
   text-align: center;
   pointer-events: none;
+}
+
+.ap-badge-compact {
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3.5px;
+  font-size: 9.5px;
+  transform: translate(3px, -3px);
 }
 
 .ap-toast {

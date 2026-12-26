@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
-import { MasterContextSync } from './context-sync.ts';
+import { countTrueCompactionEvents, MasterContextSync } from './context-sync.ts';
 import type { EventInbox } from './inbox.ts';
 import type { MemoryManager } from './memory.ts';
 import {
@@ -26,6 +26,8 @@ import type {
   DshPromptMode,
   DshScheduleService,
   DshSessionEvent,
+  DshSessionListEntry,
+  DshSessionPersistenceSnapshot,
   DshToolSpec,
   InboxEvent,
   KanbanColumn,
@@ -213,6 +215,7 @@ export class SessionRouter {
   private readonly distillCompletions = new Map<string, (success: boolean) => void>();
   private readonly activeDistillSessions = new Map<string, 'distill' | 'consolidate'>();
   private readonly agentDisposers = new Map<string, Disposer[]>();
+  private readonly workerFrozenPrompts = new Map<string, { text: string; compactionCount: number; eventCount: number }>();
   private readonly lifecycleDisposers: Disposer[] = [];
   private readonly lastReportedTurnCount = new Map<string, number>();
   private readonly structuredReportedSessions = new Set<string>();
@@ -334,6 +337,7 @@ export class SessionRouter {
     }
     for (const dispose of this.lifecycleDisposers.splice(0).reverse()) dispose();
     for (const sessionId of [...this.agentDisposers.keys()]) this.releaseAgent(sessionId);
+    this.workerFrozenPrompts.clear();
     this.changeListeners.clear();
   }
 
@@ -447,7 +451,38 @@ export class SessionRouter {
   }
 
   private isInternalSessionId(sessionId: string): boolean {
-    return sessionId === this.masterSessionId || isTriageSessionId(sessionId) || isDistillSessionId(sessionId);
+    return (
+      sessionId === this.masterSessionId ||
+      isTriageSessionId(sessionId) ||
+      isDistillSessionId(sessionId) ||
+      sessionId.startsWith('autopilot-consolidate-')
+    );
+  }
+
+  private isNonPrimaryOrigin(origin?: string): boolean {
+    return origin === 'subagent' || origin === 'side';
+  }
+
+  private getOptionalModelController(): DshContext['modelController'] {
+    const { ctx } = this.options;
+    const fromGet = ctx.get?.('modelController') as DshContext['modelController'];
+    if (fromGet !== undefined) return fromGet;
+    try {
+      return ctx.modelController;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private getOptionalSessionTitle(): DshContext['sessionTitle'] {
+    const { ctx } = this.options;
+    const fromGet = ctx.get?.('sessionTitle') as DshContext['sessionTitle'];
+    if (fromGet !== undefined) return fromGet;
+    try {
+      return ctx.sessionTitle;
+    } catch {
+      return undefined;
+    }
   }
 
   private resolveWorkspacePathById(workspaceId?: string): string | undefined {
@@ -458,12 +493,20 @@ export class SessionRouter {
   }
 
   private extractAgentMeta(agent: DshAgent): { title?: string; cwd?: string } {
+    let serviceTitle: string | undefined;
+    try {
+      serviceTitle = this.getOptionalSessionTitle()?.get(agent.session)?.title?.trim() || undefined;
+    } catch {
+      serviceTitle = undefined;
+    }
     const title =
+      serviceTitle ||
       agent.displayTitle?.trim() ||
       agent.title?.trim() ||
       agent.session?.title?.trim() ||
       undefined;
     const cwd =
+      agent.session?.header?.cwd?.trim() ||
       agent.cwd?.trim() ||
       agent.session?.cwd?.trim() ||
       this.resolveWorkspacePathById(agent.workspaceId ?? agent.session?.workspaceId);
@@ -481,6 +524,7 @@ export class SessionRouter {
     const out: UnmanagedSessionSummary[] = [];
     for (const agent of liveAgents) {
       if (!agent?.id || this.isInternalSessionId(agent.id) || managedSessionIds.has(agent.id)) continue;
+      if (this.isNonPrimaryOrigin(agent.session?.header?.origin)) continue;
       const meta = this.extractAgentMeta(agent);
       out.push({
         sessionId: agent.id,
@@ -501,20 +545,14 @@ export class SessionRouter {
       byId.set(live.sessionId, live);
     }
 
-    const mergeEntry = (entry: {
-      id?: string;
-      sessionId?: string;
-      title?: string;
-      displayTitle?: string;
-      cwd?: string;
-      workspaceId?: string;
-      status?: string;
-      running?: boolean;
-    }) => {
+    const mergeEntry = (entry: DshSessionListEntry) => {
+      if (this.isNonPrimaryOrigin(entry.origin)) return;
       const id = (entry.sessionId ?? entry.id ?? '').trim();
       if (!id || this.isInternalSessionId(id) || managedSessionIds.has(id)) return;
       const existing = byId.get(id);
-      const title = entry.displayTitle?.trim() || entry.title?.trim() || existing?.title;
+      const projectedTitle =
+        typeof entry.projections?.values?.title === 'string' ? entry.projections.values.title.trim() : '';
+      const title = projectedTitle || entry.displayTitle?.trim() || entry.title?.trim() || existing?.title;
       const cwd = entry.cwd?.trim() || this.resolveWorkspacePathById(entry.workspaceId) || existing?.cwd;
       const status = existing?.status ?? (entry.running ? 'running' : entry.status || 'idle');
       byId.set(id, {
@@ -527,10 +565,13 @@ export class SessionRouter {
     };
 
     try {
-      const listed = await this.options.ctx.sessionController.list?.();
-      if (Array.isArray(listed)) {
-        for (const item of listed) mergeEntry(item);
-      }
+      const listed = await this.options.ctx.sessionController.list?.({}, new AbortController().signal);
+      const listItems = Array.isArray(listed)
+        ? listed
+        : listed && typeof listed === 'object' && 'items' in listed && Array.isArray(listed.items)
+          ? listed.items
+          : [];
+      for (const item of listItems) mergeEntry(item);
     } catch {
       // Optional runtime listing hook; ignore unsupported failures.
     }
@@ -539,7 +580,25 @@ export class SessionRouter {
       const persistence = this.getOptionalSessionPersistence();
       const persisted = await persistence?.list?.();
       if (Array.isArray(persisted)) {
-        for (const item of persisted) mergeEntry(item);
+        for (const raw of persisted) {
+          if (!raw || typeof raw !== 'object') continue;
+          const snap = raw as DshSessionListEntry & DshSessionPersistenceSnapshot;
+          if (snap.header && typeof snap.header === 'object') {
+            mergeEntry({
+              sessionId: snap.header.id ?? snap.sessionId ?? snap.id,
+              cwd: snap.header.cwd ?? snap.cwd,
+              origin: snap.header.origin ?? snap.origin,
+              title: snap.title,
+              displayTitle: snap.displayTitle,
+              workspaceId: snap.workspaceId,
+              status: snap.status,
+              running: snap.running,
+              projections: snap.projections,
+            });
+          } else {
+            mergeEntry(snap);
+          }
+        }
       }
     } catch {
       // Optional persistence listing hook; ignore unsupported failures.
@@ -863,7 +922,12 @@ export class SessionRouter {
     ].join('\n');
 
     try {
-      await this.ensureSession(sessionId, this.options.masterCwd, instruction ? '长期记忆整理' : '旁路记忆提炼 (Distill)');
+      await this.ensureSession(
+        sessionId,
+        this.options.masterCwd,
+        instruction ? '长期记忆整理' : '旁路记忆提炼 (Distill)',
+        { ephemeral: true },
+      );
       if (this.options.ctx.workspaceRegistry.unpinSession) {
         try {
           await this.options.ctx.workspaceRegistry.unpinSession(sessionId);
@@ -990,9 +1054,15 @@ export class SessionRouter {
       const model = raw.slice(idx + 1).trim();
       if (provider && model) return { provider, model };
     }
-    if (this.options.ctx.sessionController.modelCatalog) {
+    const modelController = this.getOptionalModelController();
+    const fetchCatalog = modelController?.catalog
+      ? () => modelController.catalog()
+      : this.options.ctx.sessionController.modelCatalog
+        ? () => this.options.ctx.sessionController.modelCatalog!()
+        : undefined;
+    if (fetchCatalog) {
       try {
-        const catalog = (await this.options.ctx.sessionController.modelCatalog()) as {
+        const catalog = (await fetchCatalog()) as {
           default?: { provider?: string };
           groups?: Array<{ id?: string; models?: Array<{ id?: string; name?: string }> }>;
         };
@@ -1061,7 +1131,7 @@ export class SessionRouter {
     try {
       const settings = this.options.store.readSettings();
       const triageModel = settings.triageModel ?? this.options.triageModel ?? settings.workerDefaultModel;
-      await this.ensureSession(run.sessionId, this.options.masterCwd, '后台巡检分诊 (Triage)');
+      await this.ensureSession(run.sessionId, this.options.masterCwd, '后台巡检分诊 (Triage)', { ephemeral: true });
       if (this.options.ctx.workspaceRegistry.unpinSession) {
         try {
           await this.options.ctx.workspaceRegistry.unpinSession(run.sessionId);
@@ -1112,9 +1182,11 @@ export class SessionRouter {
 
   private async cleanupTriageSession(sessionId: string): Promise<void> {
     this.releaseAgent(sessionId);
-    const sc = this.options.ctx.sessionController;
+    const { workspaceRegistry, sessionController: sc } = this.options.ctx;
     try {
-      if (sc.delete) {
+      if (workspaceRegistry.archiveSession) {
+        await workspaceRegistry.archiveSession(sessionId, { stopActivity: true });
+      } else if (sc.delete) {
         await sc.delete({ sessionId });
       } else if (sc.archive) {
         await sc.archive({ sessionId });
@@ -1721,13 +1793,27 @@ export class SessionRouter {
     throw new Error(`DSH runtime does not expose sessionController.prompt or agent.prompt for ${sessionId}`);
   }
 
-  private async ensureSession(sessionId: string, cwd: string, title: string): Promise<DshAgent> {
+  private async ensureSession(
+    sessionId: string,
+    cwd: string,
+    title: string,
+    options?: { ephemeral?: boolean },
+  ): Promise<DshAgent> {
     const { ctx } = this.options;
     let resolved = await ctx.sessionController.resolveAgent(sessionId);
     let created = false;
     if ('error' in resolved && resolved.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd);
-      await ctx.sessionController.create({ sessionId, workspaceId: workspace.id });
+      if (options?.ephemeral && ctx.workspaceRegistry.archiveSession) {
+        try {
+          await ctx.sessionController.create({ sessionId, cwd });
+        } catch {
+          const workspace = await ctx.workspaceRegistry.create(cwd);
+          await ctx.sessionController.create({ sessionId, workspaceId: workspace.id });
+        }
+      } else {
+        const workspace = await ctx.workspaceRegistry.create(cwd);
+        await ctx.sessionController.create({ sessionId, workspaceId: workspace.id });
+      }
       resolved = await ctx.sessionController.resolveAgent(sessionId);
       created = true;
     }
@@ -1788,10 +1874,12 @@ export class SessionRouter {
     disposers.push(
       agent.ctx.systemPrompt.section({
         name: 'dsh-autopilot',
-        order: 900,
+        order: 910,
         interpolate: false,
         // Phase 1 KV-Safe: Master freezes Layer 1 between compactions (0% prefix churn);
         // dynamic state & memory file edits flow via append-only tail blocks / autopilot_context_sync.
+        // Worker static prompts are also frozen between true compactions so mutable task metadata
+        // does not emit DSH 0.3.x `system/message` prospective deltas on every step.
         text: () => {
           if (isMaster) {
             const frozen = this.contextSync.getFrozenSystemPrompt(agent.session.snapshotEvents());
@@ -1808,8 +1896,23 @@ export class SessionRouter {
           if (isDistill) {
             return frozenDistillPrompt!;
           }
-          const latestTask = this.options.store.getTask(task!.id) ?? task!;
-          return this.workerPrompt(latestTask);
+          const events = agent.session.snapshotEvents();
+          const compactionCount = countTrueCompactionEvents(events);
+          const eventCount = events.length;
+          const cached = this.workerFrozenPrompts.get(agent.id);
+          const resetDetected =
+            !cached ||
+            compactionCount > cached.compactionCount ||
+            (cached.eventCount > 0 && eventCount < cached.eventCount);
+          if (resetDetected) {
+            const latestTask = this.options.store.getTask(task!.id) ?? task!;
+            const text = this.workerPrompt(latestTask);
+            this.workerFrozenPrompts.set(agent.id, { text, compactionCount, eventCount });
+            return text;
+          }
+          cached.eventCount = eventCount;
+          cached.compactionCount = compactionCount;
+          return cached.text;
         },
       }),
     );
@@ -1822,6 +1925,7 @@ export class SessionRouter {
   }
 
   private releaseAgent(sessionId: string): void {
+    this.workerFrozenPrompts.delete(sessionId);
     const disposers = this.agentDisposers.get(sessionId);
     if (!disposers) return;
     this.agentDisposers.delete(sessionId);
